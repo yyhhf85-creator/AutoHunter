@@ -4,6 +4,11 @@ import { api } from "../api.js";
 import { useAuthBindings, emptyBinding } from "../composables/useAuthBindings.js";
 import LlmModelPicker from "./LlmModelPicker.vue";
 import LlmPoolEditor from "./LlmPoolEditor.vue";
+import ManualTargetImport from "./ManualTargetImport.vue";
+import { useManualImport } from "../composables/useManualImport.js";
+
+// 编辑已有任务时：超过这个条数就放进“导入清单”区展示，不再塞进 textarea（几万行文本框会卡死）
+const MANUAL_BULK_LOAD_THRESHOLD = 200;
 
 const props = defineProps({
   open: Boolean,
@@ -79,6 +84,26 @@ const isSiteMode = computed(() => form.target_source === "site");
 const isPoolMode = computed(() => form.target_source === "pool" || form.target_source === "both");
 const showAuthBindings = computed(() => form.target_source !== "pool");
 
+const manualBulk = useManualImport(() => form.manual_targets);
+const {
+  importedTargets,
+  importMeta,
+  importError,
+  importBusy,
+  totalCount: manualCount,
+  textCount: manualTextCount,
+  allTargets: manualAllTargets,
+  importFile: importManualFile,
+  clearImported: clearImportedManual,
+} = manualBulk;
+
+function onClearImported() {
+  const n = importedTargets.value.length;
+  if (!n) return;
+  if (!window.confirm(`确认移除这 ${n} 条目标？保存后它们将不再属于本任务。`)) return;
+  clearImportedManual();
+}
+
 function invalidateModelKey() {
   form.key_ref = "";
   models.value = [];
@@ -113,7 +138,15 @@ function fill(task) {
   form.target_source = task.target_source === "fofa" ? "pool" : (task.target_source || "pool");
   form.fofa_query = task.fofa_query || "";
   form.recon_job_id = task.recon_job_id || "";
-  form.manual_targets = (task.manual_targets || []).join("\n");
+  manualBulk.reset();
+  const savedTargets = Array.isArray(task.manual_targets) ? task.manual_targets : [];
+  if (savedTargets.length > MANUAL_BULK_LOAD_THRESHOLD) {
+    // 大批量清单单独存放在导入区，避免把几万行灌进 textarea；保存时与文本框合并
+    form.manual_targets = "";
+    manualBulk.loadImported(savedTargets);
+  } else {
+    form.manual_targets = savedTargets.join("\n");
+  }
   form.src_rules = task.src_rules || "";
   form.base_url = modelCfg.base_url || "";
   form.api_key = "";
@@ -232,7 +265,7 @@ async function save() {
     target_source: form.target_source,
     recon_job_id: (form.target_source === "pool" || form.target_source === "both") ? form.recon_job_id : "",
     fofa_query: isSiteMode.value ? form.fofa_query : "",
-    manual_targets: form.target_source === "pool" ? [] : form.manual_targets.split("\n").map((s) => s.trim()).filter(Boolean),
+    manual_targets: form.target_source === "pool" ? [] : manualAllTargets.value,
     auth_bindings: showAuthBindings.value ? exportAuthBindings() : [],
     src_rules: form.src_rules,
     concurrency: parseInt(form.concurrency) || 3,
@@ -295,11 +328,27 @@ async function save() {
         <textarea v-model="form.fofa_query" rows="4" placeholder="可写重点方向、后台位置等协作备注。登录凭据请填下方「登录凭据区」。"></textarea>
       </label>
       <label v-if="form.target_source !== 'pool'">{{ isSiteMode ? "主目标 URL（每行一个，会自动拆成多条协作路线）" : "手动目标清单（每行一个，可粘贴杂乱资产表）" }}
-        <textarea v-model="form.manual_targets" rows="8" placeholder="支持行尾备注、括号 IP、裸域名；保存时自动清理，入队时查泄露凭据"></textarea>
+        <textarea
+          v-model="form.manual_targets"
+          rows="8"
+          :placeholder="importedTargets.length
+            ? '可继续追加新目标（每行一个）；已载入的清单会保留，保存时自动合并去重'
+            : '支持行尾备注、括号 IP、裸域名；保存时自动清理，入队时查泄露凭据'"
+        ></textarea>
       </label>
-      <p v-if="form.target_source !== 'pool'" class="field-hint">
-        保存时自动清理备注/补协议/去重。
-      </p>
+      <template v-if="form.target_source !== 'pool'">
+        <ManualTargetImport
+          :count="importedTargets.length"
+          :meta="importMeta"
+          :error="importError"
+          :busy="importBusy"
+          @pick="importManualFile"
+          @clear="onClearImported"
+        />
+        <p class="field-hint">
+          保存时自动清理备注/补协议/去重。<template v-if="manualCount">共 {{ manualCount }} 条<template v-if="importedTargets.length">（文本框 {{ manualTextCount }} + 清单 {{ importedTargets.length }}）</template>。</template>
+        </p>
+      </template>
 
       <section v-if="showAuthBindings" class="auth-bindings">
         <div class="auth-bindings-head">

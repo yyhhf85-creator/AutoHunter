@@ -5,6 +5,8 @@ import { api } from "../api.js";
 import { useAuthBindings } from "../composables/useAuthBindings.js";
 import LlmModelPicker from "../components/LlmModelPicker.vue";
 import LlmPoolEditor from "../components/LlmPoolEditor.vue";
+import ManualTargetImport from "../components/ManualTargetImport.vue";
+import { useManualImport } from "../composables/useManualImport.js";
 
 const router = useRouter();
 const adv = ref(false);
@@ -27,6 +29,19 @@ const form = reactive({
 });
 const taskProviders = ref([]);
 const reconJobs = ref([]);
+// 手动清单：文本框只放手填内容；文件导入的大批量目标单独存数组，不塞进 textarea 防卡顿
+const manualBulk = useManualImport(() => form.manual_targets);
+const {
+  importedTargets,
+  importMeta,
+  importError,
+  importBusy,
+  totalCount: manualCount,
+  textCount: manualTextCount,
+  allTargets: manualAllTargets,
+  importFile: importManualFile,
+  clearImported: clearImportedManual,
+} = manualBulk;
 const singleModels = ref([]);
 const singleModelsLoading = ref(false);
 const singleModelsError = ref("");
@@ -72,9 +87,6 @@ function toggleVuln(id) {
   const extra = [...next].filter((k) => !known.includes(k));
   form.vuln_types = [...ordered, ...extra].join(",");
 }
-const manualCount = computed(() =>
-  form.manual_targets.split("\n").map((s) => s.trim()).filter(Boolean).length
-);
 const isPoolMode = computed(() => form.target_source === "pool" || form.target_source === "both");
 const showManual = computed(() => form.target_source !== "pool");
 const reconJobLabel = computed(() => {
@@ -225,7 +237,7 @@ async function submit() {
     target_source: form.target_source,
     recon_job_id: isPoolMode.value ? form.recon_job_id : "",
     fofa_query: isSiteMode.value ? form.fofa_query : "",
-    manual_targets: form.target_source === "pool" ? [] : form.manual_targets.split("\n").map((s) => s.trim()).filter(Boolean),
+    manual_targets: form.target_source === "pool" ? [] : manualAllTargets.value,
     auth_bindings: showAuthBindings.value ? exportAuthBindings() : [],
     src_rules: form.src_rules,
     concurrency: parseInt(form.concurrency) || 3,
@@ -363,9 +375,17 @@ onMounted(async () => {
           </header>
           <label class="create-sr-only" for="manual-targets">目标清单</label>
           <textarea id="manual-targets" v-model="form.manual_targets" rows="8" :placeholder="manualTargetsPlaceholder"></textarea>
+          <ManualTargetImport
+            :count="importedTargets.length"
+            :meta="importMeta"
+            :error="importError"
+            :busy="importBusy"
+            @pick="importManualFile"
+            @clear="clearImportedManual"
+          />
           <p class="create-mini">
             自动去掉行尾中文备注、括号 IP 入队、裸域名补协议、去重。入队时按根域挂泄露凭据。
-            <template v-if="manualCount">已识别 {{ manualCount }} 条。</template>
+            <template v-if="manualCount">已识别 {{ manualCount }} 条<template v-if="importedTargets.length">（手填 {{ manualTextCount }} + 导入 {{ importedTargets.length }}）</template>。</template>
           </p>
 
           <section v-if="showAuthBindings" class="auth-bindings">

@@ -5,6 +5,7 @@
 >   - **AutoHunter 挖掘 Agent**（原挖洞链路）：不再做资产测绘、不再读写 FOFA Key（也移除了 worker 的 `fofa_lookup` 工具），只从测绘资产库按 **hot（高分优先）→ standard** 取目标交给现有 worker 挖。
 > - 低评分资产只要**不是两轮快测确认的「一定纯静态且无任何攻击面」**，就绝不会被淘汰：非静态低分进 `standard` 排队，画像/归属/AI 说不准的进 `pending_audit` 纯人工审计（不自动复测）。
 > - 本地免依赖运行：未设置 `DB_URL` 时默认使用 `data/autohunter.db`（SQLite）；Docker 部署仍走 PostgreSQL（`docker compose up -d --build`）。
+> - 手动清单支持**导入 CSV / TSV / JSON / TXT 文件**（自动识别 url / host / 域名 / 网址 列，或字符串数组 / 对象数组）；导入的目标单独保存在内存列表中，不塞进文本框，几万条也不卡。新建任务与编辑任务弹窗均可用。
 > - 首次使用：进入「测绘」页 →「测绘设置」填引擎 Key → 新建测绘任务；再到「新建」挖掘任务选择「资产测绘库」即可开挖。
 
 <div align="center">

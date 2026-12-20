@@ -79,7 +79,8 @@ if [ -d "$TPL_DIR" ] && [ -n "$(ls "$TPL_DIR"/*.yaml "$TPL_DIR"/*/*.yaml 2>/dev/
   echo "[watchdog] nuclei templates: from volume ($(find -L "$TPL_DIR" -name '*.yaml' 2>/dev/null | wc -l) files)" >&2
 else
   echo "[watchdog] nuclei templates: volume empty, trying online update..." >&2
-  if nuclei -update-templates -silent 2>&1 | tail -2 >&2; then
+  # 加超时：容器内网络偶尔拉不到模板，不能让 -update-templates 卡住整个服务启动
+  if timeout 20 nuclei -update-templates -silent 2>&1 | tail -2 >&2; then
     mkdir -p "$TPL_DIR" && cp -a /root/nuclei-templates/. "$TPL_DIR"/ 2>/dev/null || true
   else
     echo "[watchdog] nuclei templates: online update failed; run scripts/sync-nuclei-templates.sh" >&2
