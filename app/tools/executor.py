@@ -6,8 +6,12 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
 import selectors
+import shutil
 import signal
 import subprocess
 import threading
@@ -20,8 +24,10 @@ import httpx
 
 from app.agents.prefilter import capped_resolution
 from app.config import worker_config
-from app.http_defaults import BROWSER_UA
+from app.http_defaults import BROWSER_UA, lenient_ssl_context
 from app.memory import drop_file_cache, drop_tree_cache, trim_process_memory
+from app.paths import data_dir
+from app.sanitize import strip_nul
 from app.tools.decoder import decode_transform as _decode_transform
 from app.tools.guard import CommandBlocked, NeedsConfirm, check_command, check_http_request
 from app.tools.js_analyzer import analyze_javascript as analyze_js_text
@@ -51,6 +57,160 @@ _REFLECT_GUIDANCE = (
     "能改成 SRC_TEST_ 哨兵、ROLLBACK、或只证明接口存在就不要做破坏。"
     "若确认是无害验证，再次调用并设 confirm_destructive=true，confirm_reason 写明原因。"
 )
+# ---------------------------------------------------------------------------
+# 取证旁证缓存（http_request / run_shell 真跑过的命令 + 输出）
+#
+# worker 调工具时【还没有 finding_id】，所以旁证按「请求/命令内容」的 sha1[:16]
+# 落到 <数据目录>/evidence/_cache/，reviewer 的复现会话按 evidence_cache_keys 取用。
+# 只写 .json（元数据）+ .txt（正文），不含截图。
+# ---------------------------------------------------------------------------
+_DATA_ROOT = data_dir()
+_CACHE_DIR_NAME = "_cache"
+
+# ---------------------------------------------------------------------------
+# 工具级并发闸门
+#
+# 20 个 worker 同时起扫描器会把 8 核打满，CPU 全耗在互相抢片上。
+# 按工具类型限流：真正的出活在 HTTP 交互，扫描器是辅助，不能让它独占 CPU。
+# ---------------------------------------------------------------------------
+_TOOL_LIMITS = {
+    "nuclei": int(os.environ.get("TOOL_LIMIT_NUCLEI", "3")),
+    "nmap": int(os.environ.get("TOOL_LIMIT_NMAP", "2")),
+    "sqlmap": int(os.environ.get("TOOL_LIMIT_SQLMAP", "2")),
+    "httpx": int(os.environ.get("TOOL_LIMIT_HTTPX", "4")),
+    "ffuf": int(os.environ.get("TOOL_LIMIT_FFUF", "2")),
+    "masscan": int(os.environ.get("TOOL_LIMIT_MASSCAN", "1")),
+}
+_TOOL_SEMS: dict[str, threading.Semaphore] = {}
+_TOOL_SEMS_LOCK = threading.Lock()
+
+
+def _tool_class(command: str) -> str | None:
+    """从命令行里认出被限流的扫描器。"""
+    text = (command or "").lower()
+    for name in _TOOL_LIMITS:
+        if re.search(rf"(?<![a-z0-9_-]){re.escape(name)}(?![a-z0-9_-])", text):
+            return name
+    return None
+
+
+def _tool_semaphore(name: str) -> threading.Semaphore:
+    sem = _TOOL_SEMS.get(name)
+    if sem is None:
+        with _TOOL_SEMS_LOCK:
+            sem = _TOOL_SEMS.get(name)
+            if sem is None:
+                sem = threading.Semaphore(max(1, int(_TOOL_LIMITS.get(name, 1))))
+                _TOOL_SEMS[name] = sem
+    return sem
+
+
+def _acquire_tool_slot(command: str):
+    name = _tool_class(command)
+    if not name:
+        return None
+    sem = _tool_semaphore(name)
+    sem.acquire()
+    return sem
+
+
+def _release_tool_slot(sem) -> None:
+    if sem is not None:
+        sem.release()
+
+
+def evidence_cache_key(text: str) -> str:
+    """缓存 key：sha1(内容)[:16]。同一请求/命令两次必得同一 key。"""
+    return hashlib.sha1(str(text or "").strip().encode("utf-8")).hexdigest()[:16]
+
+
+def evidence_cache_file(key: str, suffix: str = ".json") -> Path:
+    """<数据目录>/evidence/_cache/<key><suffix>。"""
+    path = _DATA_ROOT / "evidence" / _CACHE_DIR_NAME / ("%s%s" % (key, suffix))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def evidence_cache_dir() -> Path:
+    """<数据目录>/evidence/_cache/（reviewer 复现会话按 key 取旁证用）。"""
+    path = _DATA_ROOT / "evidence" / _CACHE_DIR_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+# 旁证正文上限：够 reviewer 看清状态码/关键字段即可，不存全量（防撞盘）
+_PROBE_CACHE_TEXT_MAX = 8192
+
+
+def cache_probe_evidence(kind: str, key_text: str, result: dict) -> str:
+    """把一次真跑过的取证（http_request / run_shell）落盘成 _cache 旁证，返回 key。
+
+    为什么需要：reviewer 的复现会话是独立跑一遍验证（不信 worker 声明），它取
+    worker 执行记录的来源就是 evidence_cache_keys + _cache。http_request / run_shell
+    真跑过的请求与命令都在这里落盘 —— 否则复现会话拿到的 worker_runs 永远是空，
+    只能从零重跑；多步链跑不完（超轮次）或目标当时不可达（限流/下线）就判
+    「复现未通过」，真洞被降级。这里补上"原始包"这一层。
+
+    只写 .json（元数据）+ .txt（请求/响应正文或命令输出）。
+    写失败一律返回 ""，绝不影响主流程。
+    """
+    try:
+        key = evidence_cache_key(key_text)
+        meta: dict[str, Any] = {"kind": kind, "cmd": str(key_text or "")[:2000], "ts": int(time.time())}
+        if kind == "http_request":
+            meta["status"] = result.get("status_code")
+            meta["url"] = str(result.get("url") or "")
+            headers = result.get("response_headers")
+            text = "\n".join([
+                "REQUEST:",
+                str(result.get("raw_request") or ""),
+                "",
+                "RESPONSE_HEADERS:",
+                json.dumps(headers, ensure_ascii=False, indent=1) if isinstance(headers, dict) else str(headers or ""),
+                "",
+                "BODY:",
+                str(result.get("body") or ""),
+            ])
+        else:
+            meta["exitCode"] = result.get("exitCode")
+            text = str(result.get("stdout") or "")
+        evidence_cache_file(key, ".json").write_text(
+            json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        evidence_cache_file(key, ".txt").write_text(
+            text[:_PROBE_CACHE_TEXT_MAX], encoding="utf-8")
+        return key
+    except Exception:  # noqa: BLE001 - 旁证落盘失败不能影响工具本身
+        return ""
+
+
+def evidence_call_guard(tool: str, key: str) -> tuple[bool, int, int]:
+    """进程内调用计数闸：返回 (allowed, used, limit)。超限不再放行。"""
+    limit = int(_EVIDENCE_CALL_LIMIT.get(tool, 1))
+    with _EVIDENCE_COUNTS_LOCK:
+        bucket = _EVIDENCE_COUNTS.setdefault(tool, {})
+        used = int(bucket.get(key, 0))
+        # limit <= 0 表示不设上限：仍然累加计数（便于日志/排查），但永不拒绝
+        if limit <= 0:
+            bucket[key] = used + 1
+            return True, used + 1, 0
+        if used >= limit:
+            return False, used, limit
+        bucket[key] = used + 1
+        return True, used + 1, limit
+
+
+def reset_evidence_counters() -> None:
+    """清空计数（换任务 / 单测用）。"""
+    with _EVIDENCE_COUNTS_LOCK:
+        _EVIDENCE_COUNTS.clear()
+
+
+def evidence_needs_side_effect_warning(cmd: str) -> bool:
+    return bool(_EVIDENCE_DESTRUCTIVE_RE.search(str(cmd or "")))
+
+
+def _clip_text(value: str, limit: int) -> str:
+    return value if len(value) <= limit else value[:limit]
 
 
 def _confirm_pause(exc: NeedsConfirm) -> dict[str, Any]:
@@ -324,6 +484,7 @@ class ToolExecutor:
             return {"ok": False, "blocked": True, "error": str(e)}
 
         start = time.time()
+        tool_slot = _acquire_tool_slot(command)
         proc: subprocess.Popen | None = None
         timed_out = False
         cancelled = False
@@ -385,6 +546,7 @@ class ToolExecutor:
         except Exception as e:
             return {"ok": False, "error": f"命令执行异常: {e}"}
         finally:
+            _release_tool_slot(tool_slot)
             if proc is not None:
                 self._active_procs.discard(proc)
                 if proc.poll() is None:
@@ -395,7 +557,7 @@ class ToolExecutor:
                         pass
 
         elapsed = round(time.time() - start, 2)
-        full_out = b"".join(chunks).decode("utf-8", "replace")
+        full_out = strip_nul(b"".join(chunks).decode("utf-8", "replace"))
         if omitted_bytes:
             full_out += f"\n\n...[输出超过 {_SHELL_CAPTURE_MAX_BYTES} 字节，已丢弃约 {omitted_bytes} 字节以保护内存]..."
         # 完整输出落地，避免截断丢证据（带体积上限，防 24x7 撞盘）
@@ -609,7 +771,7 @@ class ToolExecutor:
             self.close_http_client()
         if self._client is None or self._client.is_closed:
             kwargs: dict[str, Any] = {
-                "verify": False,
+                "verify": lenient_ssl_context(),
                 "timeout": 20,
                 "follow_redirects": False,
                 "headers": {"User-Agent": BROWSER_UA},
@@ -1184,7 +1346,7 @@ class ToolExecutor:
         body = ""
         if req.content:
             try:
-                body = req.content.decode("utf-8", "replace")
+                body = strip_nul(req.content.decode("utf-8", "replace"))
             except Exception:
                 body = "<binary>"
         return "\n".join(lines) + "\n\n" + body
@@ -1272,8 +1434,8 @@ class ToolExecutor:
                 "ok": False,
                 "error": "容器内无 node。用 run_shell 把加密改写成 python 计算，或 session_set 注入已有 Cookie。",
             }
-        out = (p.stdout or b"").decode("utf-8", "replace")
-        err = (p.stderr or b"").decode("utf-8", "replace")
+        out = strip_nul((p.stdout or b"").decode("utf-8", "replace"))
+        err = strip_nul((p.stderr or b"").decode("utf-8", "replace"))
         return {
             "ok": p.returncode == 0,
             "output": _truncate(out),
@@ -1301,3 +1463,5 @@ class ToolExecutor:
             )
         except Exception as e:
             return {"ok": False, "error": f"WAF 建议生成异常: {type(e).__name__}: {e}"}
+
+    

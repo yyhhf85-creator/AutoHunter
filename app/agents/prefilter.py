@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.http_defaults import BROWSER_HEADERS
+from app.http_defaults import BROWSER_HEADERS, lenient_ssl_context
 from app.tools.netguard import (
     LOOPBACK_SKIP_REASON,
     is_loopback_ip,
@@ -179,7 +179,7 @@ def probe(url: str, timeout: float = 8.0) -> dict:
     """探活：返回 {alive, status, server, body_len, is_spa}。失败则 alive=False。"""
     try:
         with capped_resolution():
-            with httpx.Client(timeout=timeout, verify=False, follow_redirects=True) as c:
+            with httpx.Client(timeout=timeout, verify=lenient_ssl_context(), follow_redirects=True) as c:
                 r = c.get(url, headers=BROWSER_HEADERS)
                 body = r.text or ""
                 server = r.headers.get("server", "").lower()

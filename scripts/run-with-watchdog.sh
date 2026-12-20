@@ -69,6 +69,23 @@ if [ "$WS_MAJOR" -lt 13 ] 2>/dev/null; then
   echo "[watchdog] websockets repaired, new major=$WS_MAJOR" >&2
 fi
 
+# ============================================================================
+#  nuclei 模板：优先用持久卷 /app/data/nuclei-templates（重建容器不丢），
+#  没有则尝试在线更新；两者都没有只告警，不阻断启动。
+# ============================================================================
+TPL_DIR=/app/data/nuclei-templates
+if [ -d "$TPL_DIR" ] && [ -n "$(ls "$TPL_DIR"/*.yaml "$TPL_DIR"/*/*.yaml 2>/dev/null | head -1)" ]; then
+  rm -rf /root/nuclei-templates && ln -sfn "$TPL_DIR" /root/nuclei-templates
+  echo "[watchdog] nuclei templates: from volume ($(find -L "$TPL_DIR" -name '*.yaml' 2>/dev/null | wc -l) files)" >&2
+else
+  echo "[watchdog] nuclei templates: volume empty, trying online update..." >&2
+  if nuclei -update-templates -silent 2>&1 | tail -2 >&2; then
+    mkdir -p "$TPL_DIR" && cp -a /root/nuclei-templates/. "$TPL_DIR"/ 2>/dev/null || true
+  else
+    echo "[watchdog] nuclei templates: online update failed; run scripts/sync-nuclei-templates.sh" >&2
+  fi
+fi
+
 uvicorn app.main:app --host "$HOST" --port "$PORT" &
 UVICORN_PID="$!"
 

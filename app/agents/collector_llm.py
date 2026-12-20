@@ -61,9 +61,13 @@ def judge_edu_batch(llm: LLMClient, assets: list[dict]) -> dict[int, dict]:
     for i, a in enumerate(assets):
         lines.append(
             f"[{i}] host={a.get('host','')} ip={a.get('ip','')} "
-            f"org={a.get('org','')} title={a.get('title','')}"
+            f"fofa_org={a.get('org','') or '(空)'}(测绘库组织字段，多为运营商/网络中心，不可作归属) "
+            f"title={a.get('title','')}"
         )
-    user = "# 待判定资产\n" + "\n".join(lines) + "\n\n请逐个判定是否属于中国教育行业，并给出归属学校全称；不要输出理由。"
+    user = ("# 待判定资产\n" + "\n".join(lines)
+            + "\n\n请逐个判定是否属于中国教育行业，并给出归属学校全称；不要输出理由。\n"
+              "注意：fofa_org 是测绘库的组织字段，教育网场景下几乎总是 CERNET / 中国教育和科研"
+              "计算机网这类运营商，**绝不能拿它当归属学校**；判不出就写「待确认」。")
     msg = llm.chat(
         [{"role": "system", "content": COLLECTOR_EDU_PROMPT_COMPACT},
          {"role": "user", "content": user}],

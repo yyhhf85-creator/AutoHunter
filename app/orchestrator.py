@@ -16,11 +16,13 @@ import traceback
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse, urlunparse
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import dedup
+from app.timeutil import utcnow_naive
+from app.sanitize import strip_nul
 from app.agents import collector
 from app.agents import intel as intel_lib
 from app.agents import playbook_router
@@ -28,12 +30,12 @@ from app.agents import prefilter
 from app.agents import site_collab
 from app.agents import target_cluster
 from app.agents import auth_bootstrap
-from app.agents.deepen import deepen_cap_for  # 任务级自动深挖上限（防死循环）
+from app.agents.deepen import deepen_cap_for  # 任务级深挖上限（人工+AI+lead 合计，防死循环）
 from app.agents.prompts import is_enterprise_src, should_escalate
 from app.agents.reviewer import Reviewer
 from app.agents.worker import Worker
 from app.agent_runtime import (
-    AGENT_EXECUTOR, COLLECTOR_IO_EXECUTOR,
+    AGENT_EXECUTOR, COLLECTOR_IO_EXECUTOR, WORKER_MAX_CONCURRENCY,
     QUEUE_LIVENESS_BATCH_SIZE, QUEUE_LIVENESS_CONCURRENCY,
     agent_semaphore, shutdown_agent_executor,
 )
@@ -54,6 +56,9 @@ from app.settings_service import (
 )
 from app.schemas import Finding as FindingSchema
 from app.schemas import Verdict
+
+# 报告生成的输出预算：用户要求 64K。走环境变量，便于按模型上限调。
+_MAX_TOK = int(os.environ.get("LLM_MAX_TOKENS", "65536"))
 
 logger = logging.getLogger("autohunter.orchestrator")
 
@@ -120,6 +125,8 @@ LOOP_INTERVAL = 3.0
 THREAD_EXHAUST_PAUSE_AFTER = 3
 LOW_WATERMARK = 5
 MAX_RETRY = 1  # 单 target 最多再挖 1 次
+# 容器重启恢复的独立预算：不消耗 retry_count，避免正常发布重启把在测目标判死
+MAX_RESTART_RECOVER = int(os.environ.get("TARGET_MAX_RESTART_RECOVER", "3"))
 # Worker 细粒度轨迹：运行中落库供刷新回看；worker 结束后由 maintenance.cleanup
 # 删除 TRACE_FINE_KINDS，保留 start/finish/finding_* 摘要。
 _WORKER_TRACE_KINDS = frozenset({
@@ -144,23 +151,6 @@ WORKER_WAIT_POLL_INTERVAL = float(os.environ.get("WORKER_WAIT_POLL_INTERVAL", "1
 # 等待 worker 并发位的超时：并发位被幽灵线程长期占住时 acquire 可能永远等不到，
 # 超时后把目标回队列并退出本协程，避免「启动中…」无限挂起（由下一轮 tick 再试）。
 WORKER_SEM_ACQUIRE_TIMEOUT = float(os.environ.get("WORKER_SEM_ACQUIRE_TIMEOUT", "120"))
-
-# 全局 worker 协程登记。多任务各自按本任务并发起协程时，总数会超过全局池，
-# 多出来的协程堵在 acquire() 上，目标却已经是 scanning，看板就停在「启动中」。
-# 派发前按全局余量收口。思路来自 jacketser：https://github.com/StanleyNull/AutoHunter/pull/95
-_GLOBAL_WORKER_TASKS: set[asyncio.Task] = set()
-
-
-def _worker_limit() -> int:
-    """运行时读全局并发上限。设置或环境变量改过之后，from-import 的旧值不会更新。"""
-    from app import agent_runtime
-    return int(getattr(agent_runtime, "WORKER_MAX_CONCURRENCY", 1) or 1)
-
-
-def _global_worker_slots_free() -> int:
-    for done_task in [t for t in _GLOBAL_WORKER_TASKS if t.done()]:
-        _GLOBAL_WORKER_TASKS.discard(done_task)
-    return max(0, _worker_limit() - len(_GLOBAL_WORKER_TASKS))
 REVIEW_WALL_TIMEOUT = float(os.environ.get("REVIEW_WALL_TIMEOUT", "600"))
 KILLSWEEP_WALL_TIMEOUT = float(os.environ.get("KILLSWEEP_WALL_TIMEOUT", "3600"))
 # 扩大危害深挖刻意克制：轮数少、墙钟短，打不动就撤。
@@ -172,6 +162,9 @@ KILLSWEEP_DEDUP_SCAN_LIMIT = int(os.environ.get("KILLSWEEP_DEDUP_SCAN_LIMIT", "2
 # 同一目标因临时 LLM 错误回队的最大次数（内存级，不耗 retry_count）。
 # 超过则置 dead 收敛，避免模型持续抽风时目标无限回队空转。
 MAX_TRANSIENT_LLM_REQUEUE = int(os.environ.get("MAX_TRANSIENT_LLM_REQUEUE", "5"))
+# 同一目标因数据库错误（死锁/序列化失败/连接抖动）回队的最大次数（内存级）。
+# 数据库抖动是环境问题，不是目标问题——不该一次就把目标判死。
+MAX_DB_ERROR_REQUEUE = int(os.environ.get("MAX_DB_ERROR_REQUEUE", "8"))
 # FOFA 账号无效（key 失效/过期/无 F 点/权限）连续次数达到此阈值 → 自动暂停任务，
 # 避免持续空转刷无效请求。0 表示禁用该保护。
 FOFA_AUTH_FAIL_PAUSE_THRESHOLD = int(os.environ.get("FOFA_AUTH_FAIL_PAUSE_THRESHOLD", "3"))
@@ -226,7 +219,7 @@ _WORKER_DEEPEN_ACTION_MARKERS = (
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    return utcnow_naive()
 
 
 def _worker_timeout_reason(started_at: float, last_activity_at: float, now: float) -> str:
@@ -390,6 +383,36 @@ def _llm_for_task(task: Task, on_provider_failure=None, on_provider_selected=Non
     )
 
 
+def _tool_output_of(finding) -> str:
+    """从 finding.evidence 取 worker 真跑命令的记录（`$ cmd` + 输出）。
+
+    很多洞的关键命令（注册/登录/上传恶意文件）只在这里，poc 里常写成变量赋值
+    （T=$(curl ...)）被 blocked 规则过滤，导致报告只剩一条无关命令。
+    """
+    try:
+        ev = finding.evidence
+        if not isinstance(ev, dict):
+            ev = json.loads(ev or "{}")
+        return str((ev or {}).get("tool_output") or "")
+    except Exception:
+        return ""
+
+
+def _evidence_blob_of(finding) -> str:
+    """把 evidence 里可能含真实凭证的字段拼起来，供命令占位符替换。"""
+    try:
+        ev = finding.evidence
+        if not isinstance(ev, dict):
+            ev = json.loads(ev or "{}")
+        ev = ev or {}
+        parts = [str(ev.get(k) or "") for k in
+                 ("extracted_data_sample", "tool_output", "notes")]
+        parts.append(str(finding.raw_response or ""))
+        return "\n".join(parts)
+    except Exception:
+        return ""
+
+
 class TaskRunner:
     """单个任务的不停歇循环。"""
 
@@ -418,6 +441,8 @@ class TaskRunner:
         self._worker_directive_lock = threading.Lock()
         # 临时 LLM 错误回队计数（内存级，不耗 retry_count）：防止模型持续抽风时目标无限回队。
         self._transient_llm_requeue: dict[str, int] = {}
+        # 数据库错误回队计数（内存级）：PG 抖动时回队而不是判死。
+        self._db_error_requeue: dict[str, int] = {}
         # 企业模式缓存：企业目标多为用户指定的具体资产，不做同款簇冷却/限流
         # （否则 pre-paycenter/test-gateway 等不同子系统会因"同簇打不穿3个"被误跳）。
         # 在 _tick 拿到 task 时刷新。
@@ -587,10 +612,40 @@ class TaskRunner:
             ],
         }
 
+    @staticmethod
+    async def _commit_with_retry(session: AsyncSession, attempts: int = 3) -> None:
+        """提交带重试：PG 死锁 / 序列化失败会整事务回滚，退避后重提即可成功。"""
+        delay = 0.5
+        for i in range(attempts):
+            try:
+                await session.commit()
+                return
+            except Exception as exc:  # noqa: BLE001
+                if i >= attempts - 1 or not TaskRunner._is_db_error(str(exc)):
+                    raise
+                logger.warning(
+                    "TaskRunner[%s] commit 失败（第 %d/%d 次），退避 %.1fs 后重试：%s",
+                    getattr(session, "info", {}).get("task_id", ""), i + 1, attempts, delay, exc,
+                )
+                await session.rollback()
+                await asyncio.sleep(delay)
+                delay *= 2
+
     async def _log(self, session: AsyncSession, agent: str, kind: str, message: str, level: str = "info", **payload):
+        # 抓取/模型产出可能带 NUL 字节，PG 的 jsonb/text 一律拒收，写入前统一清掉。
+        message = strip_nul(message)
+        payload = strip_nul(payload)
         session.add(TaskEvent(task_id=self.task_id, agent=agent, kind=kind, level=level,
                               message=message, payload=payload))
-        await session.commit()
+        try:
+            await self._commit_with_retry(session)
+        except Exception as exc:  # noqa: BLE001
+            # 事件流是遥测：写失败不能把 worker / 主循环拖死。
+            logger.warning("TaskRunner[%s] 事件落库失败（已丢弃该事件）：%s", self.task_id, exc)
+            try:
+                await session.rollback()
+            except Exception:
+                pass
         # ts 统一用带 UTC 标识的 ISO 字符串（…+00:00），前端 new Date 才能正确转本地时区。
         await bus.publish(self.task_id, {"agent": agent, "kind": kind, "level": level,
                                          "message": message, "ts": _now_iso(), **payload})
@@ -684,8 +739,25 @@ class TaskRunner:
                 **event_payload,
             )
 
+    def _queue_or_dead_on_restart(self, tgt: Target, reason: str) -> bool:
+        """容器重启恢复：回队重试使用独立 restart_count 预算，不消耗 retry_count。"""
+        tgt.assigned_worker = ""
+        tgt.heartbeat_at = None
+        tgt.last_error = reason[:500]
+        tgt.dead_reason = ""
+        rc = int(getattr(tgt, "restart_count", 0) or 0)
+        if rc < MAX_RESTART_RECOVER:
+            tgt.restart_count = rc + 1
+            tgt.status = "queued"
+            tgt.verdict = ""
+            return True
+        tgt.status = "dead"
+        tgt.verdict = "error"
+        tgt.dead_reason = f"{reason}，且已达重启恢复上限({MAX_RESTART_RECOVER})"
+        return False
+
     async def recover(self, session: AsyncSession) -> None:
-        """重启恢复：assigned/scanning → queued（超重试上限则转 dead 硬骨头库）；不动已有 Finding/Review。"""
+        """重启恢复：assigned/scanning → queued（独立重启预算，不消耗 retry_count）；不动已有 Finding/Review。"""
         rows = (await session.execute(
             select(Target).where(
                 Target.task_id == self.task_id, Target.status.in_(["assigned", "scanning"])
@@ -694,14 +766,14 @@ class TaskRunner:
         recovered = 0
         killed = 0
         for tgt in rows:
-            if self._queue_or_dead_after_attempt(tgt, "进程重启恢复：运行中目标回队重试"):
+            if self._queue_or_dead_on_restart(tgt, "进程重启恢复：运行中目标回队重试（不消耗常规重试）"):
                 recovered += 1
             else:
                 killed += 1
         await session.commit()
         await self._log(
             session, "orchestrator", "recover",
-            f"重启恢复：{recovered} 个进行中目标回退队列，{killed} 个超过重试上限转入硬骨头库",
+            f"重启恢复：{recovered} 个进行中目标回退队列（独立重启预算），{killed} 个超过重启恢复上限转入硬骨头库",
             recovered=recovered, killed=killed,
         )
 
@@ -826,8 +898,8 @@ class TaskRunner:
             # 若先 await refill，worker 会整段空转，看板也像「卡死」。
             self._reap_workers()
             await self._reclaim_stale(session)
-            effective_cap = min(task.concurrency, _worker_limit())
-            free = min(effective_cap - len(self._active_workers), _global_worker_slots_free())
+            effective_cap = min(task.concurrency, WORKER_MAX_CONCURRENCY)
+            free = effective_cap - len(self._active_workers)
             for _ in range(max(0, free)):
                 target = await self._pop_queued(session)
                 if not target:
@@ -920,8 +992,8 @@ class TaskRunner:
             # task.concurrency 是用户在 UI 配的期望并发；worker 实际并发还受全局信号量
             # WORKER_MAX_CONCURRENCY 封顶。这里按两者取小来决定本轮 spawn 多少，避免多起
             # 的协程只是白白阻塞在 worker_sem.acquire()（表现为"配了 N 并发但没那么多在跑"）。
-            effective_cap = min(task.concurrency, _worker_limit())
-            free = min(effective_cap - len(self._active_workers), _global_worker_slots_free())
+            effective_cap = min(task.concurrency, WORKER_MAX_CONCURRENCY)
+            free = effective_cap - len(self._active_workers)
             for _ in range(max(0, free)):
                 target = await self._pop_queued(session)
                 if not target:
@@ -942,6 +1014,8 @@ class TaskRunner:
             # 是本轮开头的快照，直接写成 idle/running 会把已提交的 stopped 盖回去。
             if await self._committed_status_halted():
                 return
+            if queued == 0 and not busy:
+                await self._maybe_resume_recon_for_drain(session, task)
             if queued == 0 and not busy and task.status == "running":
                 if task.status != "idle":
                     task.status = "idle"
@@ -950,6 +1024,57 @@ class TaskRunner:
                 task.status = "running"
                 await session.commit()
             self._flush_runtime_stats()
+
+    async def _maybe_resume_recon_for_drain(self, session: AsyncSession, task: Task) -> None:
+        """当前挖掘任务队列与在途都清空时，自动恢复「挖完后再测绘」标记的测绘任务。
+
+        标记保存在 ReconTask.state：
+            auto_resume_hunt_task = <hunt_task_id>
+        测绘恢复后新入库的资产会由本任务下一轮 refill 自动取走继续挖。
+        """
+        if (getattr(task, "target_source", "") or "") not in ("pool", "both"):
+            return
+        try:
+            from app.recon.models import ReconTask
+            from app.recon import service as recon_service
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            rows = (await session.execute(
+                select(ReconTask).where(ReconTask.status == "paused")
+            )).scalars().all()
+        except Exception:  # noqa: BLE001
+            return
+        resumed = []
+        for rt in rows:
+            st = dict(rt.state or {})
+            if str(st.get("auto_resume_hunt_task") or "") != self.task_id:
+                continue
+            if task.recon_job_id and rt.id != task.recon_job_id:
+                continue
+            st.pop("auto_resume_hunt_task", None)
+            st.pop("auto_resume_reason", None)
+            rt.state = st
+            rt.status = "running"
+            rt.progress_text = "Hunter 当前资产池已挖完，自动恢复测绘…"
+            rt.last_run_at = utcnow_naive()
+            resumed.append(rt)
+        if not resumed:
+            return
+        await session.commit()
+        for rt in resumed:
+            try:
+                await recon_service.manager.start(rt.id)
+            except Exception:
+                logger.exception("auto resume recon task %s failed", rt.id)
+            try:
+                await self._log(
+                    session, "collector", "recon_auto_resume",
+                    f"当前资产池已挖完，自动恢复测绘任务「{rt.name or rt.id[:8]}」，新资产会自动入队继续测",
+                    recon_task_id=rt.id,
+                )
+            except Exception:
+                pass
 
     def _flush_runtime_stats(self) -> None:
         persist_usage(self.task_id)
@@ -1031,6 +1156,10 @@ class TaskRunner:
         skipped_cooldown = 0
         eligible: list[Target] = []
         for target in candidates:
+            # 已有活跃协程在跑的目标不再出队：外部把 status 改回 queued 时（UI 重挖、
+            # 手工置队）它会重新出现在候选里，再派一次就是双协程空转。
+            if target.id in self._active_workers:
+                continue
             if self._llm_provider_retry_after.get(target.id, 0) > now:
                 continue
             key = target_cluster.target_cluster_key(target.host or target.url, target.title, target.org)
@@ -1293,6 +1422,17 @@ class TaskRunner:
         probe_reason = str(probe.get("reason") or "")
         if probe.get("skip") and "回环" in probe_reason:
             return probe_reason
+        if target.source == "recon":
+            # 测绘侧已完成两轮静态快测：能进 hot/standard 的一定不是「纯静态展示页」。
+            # 低分只决定派发排序（priority_score DESC），绝不因低分/特征词拦掉可挖资产。
+            # 仅保留安全（回环/敏感）与 5xx 暂缓，避免把暂时不可用的站直接判死。
+            reason = str(probe.get("reason") or "")
+            if probe.get("skip") and reason:
+                if any(k in reason for k in ("敏感", "回环")):
+                    return f"{reason}，不交给 worker"
+                if any(marker in reason for marker in _TRANSIENT_UNREACHABLE_REASONS):
+                    return f"{reason}，本轮不交给 worker，避免消耗 token"
+            return ""
         if not QUEUE_LOW_SUCCESS_SKIP:
             return ""
         # 定向深挖和通杀验证目标是明确有线索的例外，不因低分/静态特征提前拦。
@@ -1368,23 +1508,26 @@ class TaskRunner:
         return any(marker in reason for marker in ("无可利用", "无果", "自动收敛", "打不穿", "timeout", "超时"))
 
     def _spawn_worker(self, task: Task, target: Target) -> None:
-        cancel_event = threading.Event()
-        self._cancelled_targets.discard(target.id)
+        # 同一 target 绝不并发两个协程（空转/烧 token 的根源之一）：
+        # 外部把 status 改回 queued（UI 重挖 / 手工置队）时，上一轮协程可能还在跑，
+        # 这里拦下来并把它回滚成 scanning，等它自己收尾，不再新建第二个。
         prev = self._active_workers.get(target.id)
         if prev is not None and not prev.done():
-            # 关键诊断：同一 target 已有未结束的协程，却又被派发 → 双协程！
-            logger.error("[double_spawn] target=%s 已有未结束协程仍被重复派发！", target.id[:8])
+            logger.warning("[spawn_guard] target=%s 已有未结束协程，本次派发被拦下", target.id[:8])
+            if target.status in ("queued", "assigned"):
+                target.status = "scanning"
+            return
+        cancel_event = threading.Event()
+        self._cancelled_targets.discard(target.id)
         self._worker_cancel_events[target.id] = cancel_event
         t = asyncio.create_task(self._run_worker(task.id, target.id, target.url, cancel_event))
         self._active_workers[target.id] = t
-        _GLOBAL_WORKER_TASKS.add(t)
 
     def _reap_workers(self) -> None:
         done = [tid for tid, t in self._active_workers.items() if t.done()]
         for tid in done:
             task = self._active_workers.pop(tid, None)
             if task:
-                _GLOBAL_WORKER_TASKS.discard(task)
                 # 关键：worker 协程若异常死亡，绝不静默吞掉——记后端日志留痕，
                 # 否则又会出现「worker 挖到一半莫名其妙消失」且无从追查。
                 try:
@@ -1697,7 +1840,13 @@ class TaskRunner:
             .join(Target, Target.id == Finding.target_id)
             .where(
                 Target.host == host_key,
-                Finding.status != "superseded",
+                # superseded 排除的是「深挖让位的旧线索」，避免挡住新一轮打穿；
+                # 但同任务内 deepen 打回的前身（回炉中的洞）必须留在查重池——
+                # 否则 worker 打回后立刻重交同洞会绕过查重（v3 验收三连重交实证）。
+                # 判定：superseded 且 review.user_status='deepening'（回炉中）→ 纳入。
+                or_(Finding.status != "superseded",
+                    and_(Finding.status == "superseded",
+                         Review.user_status == "deepening")),
             )
             .order_by(Finding.created_at.desc())
             .limit(40)
@@ -2100,8 +2249,7 @@ class TaskRunner:
                 fofa_key = engine_cfg["key"]
                 fofa_base_url = engine_cfg["base_url"]
             if tgt:
-                # 全局并发位还没拿到。这里标 scanning 的话，等位的目标会在看板上显示成正在挖。
-                # 保持 _pop_queued 写入的 assigned，acquire 成功后再改 scanning。
+                tgt.status = "scanning"
                 self._live[target_id]["score"] = tgt.priority_score
                 self._live[target_id]["score_reason"] = tgt.priority_reason
                 deepen_context = tgt.deepen_context or None
@@ -2232,21 +2380,13 @@ class TaskRunner:
             self._worker_last_activity.pop(target_id, None)
             async with SessionLocal() as s2:
                 tgt = await s2.get(Target, target_id)
-                if tgt is not None and tgt.status in ("assigned", "scanning"):
+                if tgt is not None and tgt.status == "scanning":
                     tgt.status = "queued"
                     tgt.assigned_worker = ""
                     tgt.heartbeat_at = None
                     tgt.last_error = f"等待 worker 并发位超时({WORKER_SEM_ACQUIRE_TIMEOUT:.0f}s)，已回队"
                     await s2.commit()
             return
-        try:
-            async with SessionLocal() as s3:
-                scanning = await s3.get(Target, target_id)
-                if scanning is not None and scanning.status == "assigned":
-                    scanning.status = "scanning"
-                    await s3.commit()
-        except Exception:
-            logger.warning("TaskRunner[%s] 置 scanning 失败 target=%s", self.task_id, target_id[:8])
         # 心跳放在拿到并发位之后再起：确保它的生命周期与 worker_future 完全对齐，
         # 任何一条退出路径都能在下方 finally 里把它取消，杜绝心跳协程泄漏。
         heartbeat_task = asyncio.create_task(self._heartbeat_target(target_id))
@@ -2417,6 +2557,7 @@ class TaskRunner:
                             affected_scope=f.get("affected_scope", ""),
                             kill_chain=f.get("kill_chain", []),
                             self_check=f.get("self_check", {}),
+                            evidence_cache_keys=f.get("evidence_cache_keys", []),
                             dedup_key=dedup_key, status="pending_review",
                             **self._live_llm_fields(target_id),
                         ))
@@ -2505,6 +2646,7 @@ class TaskRunner:
                             affected_scope=f.get("affected_scope", ""),
                             kill_chain=f.get("kill_chain", []),
                             self_check=f.get("self_check", {}),
+                            evidence_cache_keys=f.get("evidence_cache_keys", []),
                             dedup_key=dedup_key, status="pending_review",
                             **llm_fields,
                         ))
@@ -2625,6 +2767,8 @@ class TaskRunner:
             )
 
     async def _persist_worker_result(self, task_id: str, target_id: str, result: dict) -> None:
+        # worker 结果里带着抓取原文/模型正文，可能含 NUL；PG 的 jsonb/text 都会拒收。
+        result = strip_nul(result)
         async with SessionLocal() as session:
             tgt = await session.get(Target, target_id)
             if not tgt:
@@ -2668,18 +2812,32 @@ class TaskRunner:
                     or self._is_transient_worker_error(error_text)
                 )
             )
+            # 数据库侧错误（死锁/序列化失败/连接抖动）：与 LLM 抖动同性质——是环境问题，
+            # 不是「这个目标打不动」。归入回队路径，否则一次抖动手就把还能挖的目标判死。
+            db_error = (
+                verdict == Verdict.error.value
+                and not findings
+                and self._is_db_error(error_text)
+            )
             # 自动深挖回火标记（worker 突破有线索时设置，用于日志）。
             auto_deepen_info = None
             # worker 主动回队标记；回队不是终态，不能再记 target_done。
             worker_requeue_info = None
             # 临时错误回队有上限：模型持续抽风时不能让目标无限空转。
             transient_exhausted = False
+            db_error_exhausted = False
             if transient_llm_error:
                 cnt = self._transient_llm_requeue.get(target_id, 0) + 1
                 self._transient_llm_requeue[target_id] = cnt
                 if cnt > MAX_TRANSIENT_LLM_REQUEUE:
                     transient_llm_error = False
                     transient_exhausted = True
+            if db_error:
+                db_cnt = self._db_error_requeue.get(target_id, 0) + 1
+                self._db_error_requeue[target_id] = db_cnt
+                if db_cnt > MAX_DB_ERROR_REQUEUE:
+                    db_error = False
+                    db_error_exhausted = True
 
             runtime = result.get("_runtime") if isinstance(result.get("_runtime"), dict) else {}
             runtime_model = str(runtime.get("model") or "").strip()
@@ -2718,6 +2876,7 @@ class TaskRunner:
                             affected_scope=f.get("affected_scope", ""),
                             kill_chain=f.get("kill_chain", []),
                             self_check=f.get("self_check", {}),
+                            evidence_cache_keys=f.get("evidence_cache_keys", []),
                             dedup_key=dedup_key, status="pending_review",
                             **self._finding_llm_fields(
                                 model=f.get("_llm_model") or f.get("llm_model") or runtime_model,
@@ -2826,7 +2985,7 @@ class TaskRunner:
                 tgt.last_error = error_text[:500]
                 tgt.dead_reason = ""
                 self._apply_resume_context(tgt, result)
-            elif transient_llm_error:
+            elif transient_llm_error or db_error:
                 tgt.verdict = ""
                 tgt.status = "queued"
                 tgt.assigned_worker = ""
@@ -2840,7 +2999,7 @@ class TaskRunner:
                 pass
             elif provider_cooldown:
                 pass
-            elif transient_llm_error:
+            elif transient_llm_error or db_error:
                 pass
             elif verdict == Verdict.found.value or findings:
                 tgt.status = "done"
@@ -2931,6 +3090,15 @@ class TaskRunner:
                     f"LLM 持续异常：临时错误回队已达上限 {MAX_TRANSIENT_LLM_REQUEUE} 次，模型服务可能不稳定"
                 )[:300]
                 self._transient_llm_requeue.pop(target_id, None)
+            elif db_error_exhausted:
+                tgt.status = "dead"
+                tgt.assigned_worker = ""
+                tgt.heartbeat_at = None
+                tgt.last_error = error_text[:500]
+                tgt.dead_reason = (
+                    f"数据库错误：回队已达上限 {MAX_DB_ERROR_REQUEUE} 次，检查 PG 健康度"
+                )[:300]
+                self._db_error_requeue.pop(target_id, None)
             else:
                 tgt.status = "dead"  # error：置 dead 并记因，避免无声卡死
                 tgt.assigned_worker = ""
@@ -2940,6 +3108,8 @@ class TaskRunner:
             # 目标已离开「持续临时错误」状态（成功/无果/置dead），清理回队计数避免泄漏累积。
             if not transient_llm_error:
                 self._transient_llm_requeue.pop(target_id, None)
+            if not db_error:
+                self._db_error_requeue.pop(target_id, None)
             # LLM 端点池：本目标退出冷却态时清理其任务级 retry_after（PR #12）。
             if not provider_cooldown:
                 self._llm_provider_retry_after.pop(target_id, None)
@@ -2950,7 +3120,7 @@ class TaskRunner:
             produced_new_finding = (verdict == Verdict.found.value) or bool(findings)
             if tgt.status == "dead" and not produced_new_finding:
                 revived_origin_fid = await self._revive_deepen_origin(session, tgt)
-            await session.commit()
+            await self._commit_with_retry(session)
             if auto_deepen_info:
                 host, dc, lead = auto_deepen_info
                 await self._log(session, "worker", "auto_deepen",
@@ -2969,6 +3139,16 @@ class TaskRunner:
                                 f"目标 {tgt.host} 因{cooldown_label}回队，约 {retry_after} 秒后重试: "
                                 f"{error_text[:120]}",
                                 level="warn", target_id=target_id, verdict="retry", findings=0)
+            elif db_error:
+                await self._log(session, "worker", "target_requeued",
+                                f"目标 {tgt.host} 因数据库错误回队列(第 "
+                                f"{self._db_error_requeue.get(target_id, 0)}/{MAX_DB_ERROR_REQUEUE} 次): "
+                                f"{error_text[:120]}",
+                                level="warn", target_id=target_id, verdict="retry", findings=0)
+            elif db_error_exhausted:
+                await self._log(session, "worker", "target_done",
+                                f"目标 {tgt.host} 因数据库错误回队达上限 {MAX_DB_ERROR_REQUEUE} 次收敛置 dead",
+                                level="error", target_id=target_id, verdict="dead", findings=0)
             elif transient_llm_error:
                 await self._log(session, "worker", "target_requeued",
                                 f"目标 {tgt.host} 因临时 LLM 错误回队列(第 "
@@ -3069,6 +3249,26 @@ class TaskRunner:
         return any(m in text for m in markers)
 
     @staticmethod
+    def _is_db_error(error: str) -> bool:
+        """数据库侧瞬时错误（死锁/序列化失败/连接抖动/锁等待超时）。
+
+        与 LLM 抖动同性质：环境问题，不是「这个目标打不动」。
+        """
+        text = (error or "").lower()
+        if not text:
+            return False
+        markers = (
+            "deadlockdetected", "deadlock detected", "死锁",
+            "serializationfailure", "could not serialize", "序列化失败",
+            "operationalerror", "interfaceerror", "databaseerror",
+            "connection was closed", "connection reset", "server closed the connection",
+            "too many connections", "remaining connection slots",
+            "database is locked", "sqlite3.operationalerror",
+            "pendingrollbackerror",
+        )
+        return any(m in text for m in markers)
+
+    @staticmethod
     def _is_quota_error(error: str) -> bool:
         text = (error or "").lower()
         return any(k in text for k in ("额度不足", "余额不足", "insufficient_quota", "billing", "balance"))
@@ -3154,6 +3354,8 @@ class TaskRunner:
                 evidence=f.evidence or {}, affected_scope=f.affected_scope,
                 kill_chain=f.kill_chain or [], self_check=f.self_check or {},
                 owner=f.owner or "",
+                # v2 表单 + 取证缓存键：reviewer 校对表单、复现承接 worker 执行证据的输入
+                evidence_cache_keys=f.evidence_cache_keys or [],
             )
             llm = _llm_for_task(
                 task_obj,
@@ -3816,6 +4018,7 @@ class TaskRunner:
                         affected_scope=finding_payload["affected_scope"],
                         kill_chain=finding_payload["kill_chain"],
                         self_check={},
+                        evidence_cache_keys=getattr(origin, "evidence_cache_keys", None) or [],
                         dedup_key=new_key, status="pending_review",
                         llm_model=getattr(origin, "llm_model", "") or "",
                         llm_base_url=getattr(origin, "llm_base_url", "") or "",

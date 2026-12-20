@@ -1,11 +1,12 @@
 <script setup>
-import { ref, onMounted, onUnmounted, computed, watch, nextTick } from "vue";
+import { ref, reactive, onMounted, onUnmounted, computed, watch, nextTick, defineAsyncComponent } from "vue";
 import { api, wsUrl, authRoleRef, authReadyRef, loadAuthRole } from "../api.js";
 import { copyText, formatLlmErrorCopy, isLlmErrorEvent } from "../clipboard.js";
 import { effectiveSeverity, buildReportMd, buildEdusrcToolReport } from "../report.js";
 import { fmtLocalTime } from "../format.js";
 import ReportDrawer from "../components/ReportDrawer.vue";
 import TaskEditModal from "../components/TaskEditModal.vue";
+
 
 defineOptions({ name: "BoardView" });
 
@@ -18,7 +19,7 @@ const liveWorkers = ref([]);       // 在跑 worker 活态
 const liveEscalations = ref([]);   // 扩大危害活态
 const siteCollab = ref(null);      // 单站协作态势（三阶段路线流水线，仅 site 任务）
 const queue = ref([]);             // 复审队列
-const submitItems = ref([]);       // 待提交
+const submitItems = ref([]);       // 未提交
 const killsweepItems = ref([]);    // 通杀列
 const rejectedItems = ref([]);     // 已驳回
 const archivedItems = ref([]);     // AI 未采纳归档（ignored/deepen，可救回）
@@ -28,6 +29,75 @@ const searchText = ref("");
 const submittedFilter = ref(false);
 const drawerId = ref(null);
 const drawerMode = ref("view");
+
+const submitChecked = ref(new Set());   // 未提交 tab 勾选
+const reviewChecked = ref(new Set());   // 复审队列 tab 勾选
+
+/** 勾选集合纯切换（两 tab 共用；返回新 Set 触发响应式） */
+function toggleCheck(set, id, checked) {
+  const next = new Set(set);
+  if (checked) next.add(id);
+  else next.delete(id);
+  return next;
+}
+
+// ===== 多选模式（复审队列 / 未提交 两个列表共用）=====
+// 设计：列表默认**不带勾选框**（小方块难点、还占位），点「多选」进模式后
+// 整张卡片就是命中区——点卡片任意位置即选中/取消，再退出模式即恢复"点开详情"。
+const multiMode = reactive({ review: false, submit: false });
+
+function pickRef(which) {
+  return which === "review" ? reviewChecked : submitChecked;
+}
+function multiOn(which) {
+  return !!multiMode[which];
+}
+function enterMulti(which) {
+  multiMode[which] = true;
+}
+function exitMulti(which) {
+  multiMode[which] = false;
+  pickRef(which).value = new Set();
+}
+const pickAnchor = reactive({ review: "", submit: "" });   // Shift 连选的锚点
+
+/** 卡片点击：多选模式下切换选中（支持 Shift 连选），否则打开详情 */
+function rowClick(which, id, locked = false, evt = null) {
+  if (multiMode[which] && !locked) {
+    const rows = (which === "review" ? filteredQueue.value : filteredSubmit.value) || [];
+    const ref0 = pickRef(which);
+    const willSelect = !ref0.value.has(id);
+    const anchor = pickAnchor[which];
+    if (evt && evt.shiftKey && anchor && anchor !== id) {
+      const a = rows.findIndex((r) => r.id === anchor);
+      const b = rows.findIndex((r) => r.id === id);
+      if (a >= 0 && b >= 0) {
+        const next = new Set(ref0.value);
+        rows.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((r) => {
+          if (which === "submit" && r.review?.submitted) return;
+          if (willSelect) next.add(r.id);
+          else next.delete(r.id);
+        });
+        ref0.value = next;
+        return;
+      }
+    }
+    ref0.value = toggleCheck(ref0.value, id, willSelect);
+    pickAnchor[which] = id;
+    return;
+  }
+  if (which === "review") openReview(id);
+  else openSubmit(id, locked);
+}
+function selectAllRows(which, rows) {
+  const ids = (rows || []).filter((f) => !f.review?.submitted).map((f) => f.id);
+  pickRef(which).value = new Set(ids);
+}
+function clearRows(which) {
+  pickRef(which).value = new Set();
+}
+
+
 const toastMsg = ref("");
 const editOpen = ref(false);
 const invalidatingKillsweepId = ref(null);
@@ -91,7 +161,10 @@ async function loadTask() {
 }
 async function loadQueue() {
   const id = props.id;
-  const rows = await api.reviewQueue(id, undefined, { slim: 1 });
+  // compact=true：列表只要轻量字段。非 compact 会让后端逐条联网补 owner_proof
+  // （ip138，0.45s 串行节流 + 8s 超时），几十条就超过网关 60s 上限 → 队列页面空白。
+  // 详情走 ReportDrawer（自己按 finding id 拉全量），列表不需要重字段。
+  const rows = await api.reviewQueue(id, undefined, { compact: true });
   if (id === props.id) queue.value = rows.map(withSearchCache);
 }
 async function loadSubmit(opts = {}) {
@@ -102,7 +175,6 @@ async function loadSubmit(opts = {}) {
   try {
     const res = await api.submitList(id, submittedFilter.value, undefined, {
       compact: true,
-      slim: 1,
       limit: SUBMIT_PAGE_SIZE,
       offset,
     });
@@ -122,7 +194,8 @@ async function loadKillsweeps() {
 }
 async function loadRejected() {
   const id = props.id;
-  const rows = await api.rejectedList(id, undefined, { slim: 1 });
+  // 同 loadQueue：列表只要轻量字段，重字段由 ReportDrawer 打开时按 id 拉。
+  const rows = await api.rejectedList(id, undefined, { compact: true });
   if (id === props.id) rejectedItems.value = rows.map(withSearchCache);
 }
 async function loadArchived(opts = {}) {
@@ -132,7 +205,7 @@ async function loadArchived(opts = {}) {
   archivedLoading.value = true;
   try {
     const res = await api.archivedList(id, undefined, {
-      slim: 1,
+      compact: true,
       limit: ARCHIVED_PAGE_SIZE,
       offset,
     });
@@ -729,7 +802,6 @@ async function loadBoard() {
       if (b.llm_usage) task.value.llm_usage = b.llm_usage;
       if (b.engine_usage) task.value.engine_usage = b.engine_usage;
     }
-    loadWillScanSummary();
     if (!events.value.length && b.events?.length) {
       const existingByKey = new Map(events.value.map((e) => [streamEventStableKey(e), e]));
       events.value = b.events
@@ -739,52 +811,6 @@ async function loadBoard() {
     }
   } finally {
     if (id === props.id) boardReady.value = true;
-  }
-}
-
-const willScanSummary = ref({ hosts: 0, targets: 0, scanning_targets: 0 });
-async function loadWillScanSummary() {
-  if (!props.id) return;
-  try {
-    willScanSummary.value = await api.hostsSummary(props.id);
-  } catch {
-    willScanSummary.value = { hosts: 0, targets: 0, scanning_targets: 0 };
-  }
-}
-const willScanOpen = ref(false);
-const willScanLoading = ref(false);
-const willScanHosts = ref([]);
-const willScanError = ref("");
-async function loadWillScan() {
-  if (willScanLoading.value) return;
-  willScanLoading.value = true;
-  willScanError.value = "";
-  try {
-    const rows = await api.listTaskHosts(props.id, { will_scan: 1, checked_only: 0, limit: 2000 });
-    willScanHosts.value = (rows || [])
-      .filter((r) => r.status === "queued" || r.status === "scanning")
-      .sort((a, b) => b.target_count - a.target_count || String(a.host).localeCompare(String(b.host)));
-  } catch (e) {
-    willScanError.value = String(e?.message || e);
-    willScanHosts.value = [];
-  } finally {
-    willScanLoading.value = false;
-  }
-}
-function openWillScan() {
-  willScanOpen.value = true;
-  loadWillScan();
-}
-function closeWillScan() {
-  willScanOpen.value = false;
-}
-async function copyWillScan() {
-  const text = willScanHosts.value.map((h) => h.host).join("\n");
-  try {
-    await copyText(text);
-    toast(`已复制 ${willScanHosts.value.length} 个域名`);
-  } catch (e) {
-    toast(`复制失败：${e?.message || e}`);
   }
 }
 
@@ -855,9 +881,17 @@ function syncPollers() {
   }), running ? 15000 : 30000);
 }
 
+/** Esc 退出多选模式（顺手清空选择） */
+function onKeydown(ev) {
+  if (ev.key !== "Escape") return;
+  if (multiMode.review) exitMulti("review");
+  if (multiMode.submit) exitMulti("submit");
+}
+
 onMounted(async () => {
   window.addEventListener("autohunter-auth-role", onAuthOrTokenChange);
   window.addEventListener("autohunter-token-changed", onAuthOrTokenChange);
+  window.addEventListener("keydown", onKeydown);
   if (!authReadyRef.value) await loadAuthRole();
   await bootstrapTask();
   syncPollers();
@@ -865,6 +899,7 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener("autohunter-auth-role", onAuthOrTokenChange);
   window.removeEventListener("autohunter-token-changed", onAuthOrTokenChange);
+  window.removeEventListener("keydown", onKeydown);
   closeWs(true);
   clearInterval(poll);
   clearInterval(boardPoll);
@@ -935,7 +970,11 @@ async function onTaskSaved(updated) {
 }
 
 function openReview(id) { drawerId.value = id; drawerMode.value = "review"; }
-function openSubmit(id) { drawerId.value = id; drawerMode.value = "submit"; }
+/** 已提交的行打开**只读漏洞详情**（view），不要再给"标记为已提交"那套操作 */
+function openSubmit(id, submitted = false) {
+  drawerId.value = id;
+  drawerMode.value = submitted ? "view" : "submit";
+}
 function openRejected(id) { drawerId.value = id; drawerMode.value = "rejected"; }
 function openArchived(id) { drawerId.value = id; drawerMode.value = "archived"; }
 async function skipTarget(w) {
@@ -1468,24 +1507,32 @@ async function toggleAutoKillsweep(ev) {
 }
 const taskModeName = computed(() => isEnterpriseTask.value ? "企业SRC" : "EduSRC");
 const targetSourceName = computed(() => (({
-  fofa: "测绘搜集",
+  pool: "资产测绘库",
+  fofa: "资产测绘库",
   manual: "手动清单",
-  both: "测绘+手动",
+  both: "测绘库+手动",
   site: "单站协作",
 })[task.value?.target_source] || task.value?.target_source || "-"));
-const engineName = computed(() => (({
-  fofa: "FOFA",
-  quake: "360 Quake",
-  hunter: "Hunter",
-  zoomeye: "ZoomEye",
-  shodan: "Shodan",
-  censys: "Censys",
-})[task.value?.engine] || task.value?.engine || "FOFA"));
+const engineName = computed(() => {
+  const src = task.value?.target_source;
+  if (!task.value?.engine && ["pool", "fofa", "both"].includes(src)) return "资产测绘库";
+  return ({
+    fofa: "FOFA",
+    quake: "360 Quake",
+    hunter: "Hunter",
+    zoomeye: "ZoomEye",
+    shodan: "Shodan",
+    censys: "Censys",
+  }[task.value?.engine] || task.value?.engine || "资产测绘库");
+});
 const missionScopeText = computed(() => {
-  if (task.value?.target_source === "site") {
+  const src = task.value?.target_source;
+  if (src === "site") {
     return task.value?.fofa_query || task.value?.manual_targets?.[0] || "单站协作";
   }
-  return task.value?.fofa_query || "手动清单";
+  if (src === "pool") return "资产测绘库待挖池 · 按评分排序，高分优先";
+  if (src === "both") return "资产测绘库 + 手动清单";
+  return task.value?.manual_targets?.[0] || task.value?.fofa_query || "手动清单";
 });
 const missionEyebrow = computed(() => {
   if (task.value?.target_source === "site") return "COOPERATIVE SINGLE-SITE OPERATION";
@@ -1603,7 +1650,7 @@ function parseEventTs(ts) {
           <span v-if="task.target_source !== 'manual' && task.target_source !== 'site'" class="engine-badge">{{ engineName }}</span>
           <span>{{ missionScopeText }}</span>
           <span>并发 {{ task.concurrency }}</span>
-          <span>自动深挖 ×{{ task.deepen_cap ?? 2 }}</span>
+          <span>深挖 ×{{ task.deepen_cap ?? 2 }}</span>
           <span>{{ runState.hint }}</span>
         </div>
         <div class="mission-runtime">
@@ -1729,22 +1776,11 @@ function parseEventTs(ts) {
         <span class="metric-k">REVIEW</span><b>{{ reviewCount }}</b><em>待复审</em>
       </div>
       <div class="metric-card ok">
-        <span class="metric-k">READY</span><b>{{ submitCount }}</b><em>待提交</em>
+        <span class="metric-k">READY</span><b>{{ submitCount }}</b><em>未提交</em>
       </div>
       <div class="metric-card sweep">
         <span class="metric-k">SWEEP</span><b>{{ sweepCount }}</b><em>通杀列</em>
       </div>
-    </div>
-
-    <div class="asset-strip">
-      <button
-        type="button"
-        class="filter-chip will-scan-btn"
-        :title="`${willScanSummary.hosts} 个域名、${willScanSummary.targets} 个目标待挖（其中 ${willScanSummary.scanning_targets} 个正在扫描）`"
-        @click="openWillScan"
-      >
-        待挖域名 <b>{{ willScanSummary.hosts }}</b>
-      </button>
     </div>
 
     <div class="tabs" role="tablist">
@@ -1756,7 +1792,7 @@ function parseEventTs(ts) {
         <i v-if="reviewCount">{{ reviewCount }}</i>
       </button>
       <button type="button" role="tab" :aria-selected="tab === 'submit'" :class="{ active: tab === 'submit' }" @click="tab = 'submit'">
-        <span class="tab-long">待提交</span><span class="tab-short">提交</span>
+        <span class="tab-long">未提交</span><span class="tab-short">提交</span>
         <i v-if="submitCount">{{ submitCount }}</i>
       </button>
       <button type="button" role="tab" :aria-selected="tab === 'killsweep'" :class="{ active: tab === 'killsweep' }" @click="tab = 'killsweep'">
@@ -1924,6 +1960,18 @@ function parseEventTs(ts) {
       <div class="submit-toolbar">
         <small v-if="reviewCount" class="muted">待复审 {{ reviewCount }} 条 · 导出全部，不受搜索框影响</small>
         <span class="grow"></span>
+        <template v-if="!readonly">
+          <button v-if="!multiOn('review')" class="btn-multi" type="button"
+                  title="进入多选：之后点卡片任意位置即选中/取消" @click="enterMulti('review')">☑ 多选</button>
+          <template v-else>
+            <button class="btn-multi" type="button"
+                    :disabled="!filteredQueue.length"
+                    @click="selectAllRows('review', filteredQueue)">全选（{{ filteredQueue.length }}）</button>
+            <button class="btn-multi" type="button"
+                    :disabled="!reviewChecked.size" @click="clearRows('review')">取消全选</button>
+            <button class="btn-multi is-on" type="button" @click="exitMulti('review')">退出多选</button>
+          </template>
+        </template>
         <button
           type="button"
           title="复制当前任务全部待复审报告（完整 Markdown，含证据链）"
@@ -1953,7 +2001,10 @@ function parseEventTs(ts) {
       </div>
       <div v-if="!queue.length" class="empty">没有待复审的漏洞（AI 采纳后会进这里）</div>
       <div v-else-if="!filteredQueue.length" class="empty">没有匹配当前关键词的复审漏洞</div>
-      <div v-for="f in filteredQueue" :key="f.id" class="result-row" @click="openReview(f.id)">
+      <div v-for="f in filteredQueue" :key="f.id" class="result-row"
+           :class="{ selecting: multiOn('review'), picked: multiOn('review') && reviewChecked.has(f.id) }"
+           @click="rowClick('review', f.id, false, $event)">
+        <span v-if="multiOn('review')" class="row-pick" :class="{ on: reviewChecked.has(f.id) }"></span>
         <span class="sev-pill" :class="effectiveSeverity(f)">{{ effectiveSeverity(f) }}</span>
         <div class="rr-main">
           <div class="rr-title">{{ f.title }}</div>
@@ -1964,31 +2015,48 @@ function parseEventTs(ts) {
       </div>
     </div>
 
-    <!-- 待提交 -->
+    <!-- 未提交 -->
     <div v-show="tab === 'submit'" class="list-panel">
-      <div class="list-head"><span>待提交</span><small>人工通过后的 SRC 报告池</small></div>
+      <div class="list-head"><span>未提交</span><small>人工通过后的漏洞池——确认要上报后点「标记已提交」</small></div>
       <div class="submit-toolbar">
         <label class="inline"><input type="checkbox" v-model="submittedFilter" @change="loadTabData('submit')" /> 只看已提交</label>
         <small v-if="submitItems.length" class="muted">已加载 {{ submitItems.length }} 条{{ submitHasMore ? "，还有更多" : "" }}</small>
         <span class="grow"></span>
+        <template v-if="!readonly">
+          <button v-if="!multiOn('submit')" class="btn-multi" type="button"
+                  title="进入多选：之后点卡片任意位置即选中/取消" @click="enterMulti('submit')">☑ 多选</button>
+          <template v-else>
+            <button class="btn-multi" type="button"
+                    :disabled="!filteredSubmit.length"
+                    @click="selectAllRows('submit', filteredSubmit)">全选（{{ filteredSubmit.length }}）</button>
+            <button class="btn-multi" type="button"
+                    :disabled="!submitChecked.size" @click="clearRows('submit')">取消全选</button>
+            <button class="btn-multi is-on" type="button" @click="exitMulti('submit')">退出多选</button>
+          </template>
+        </template>
         <button @click="copyAll" :disabled="!submitItems.length || bulkWorking">复制全部 Markdown</button>
         <button @click="exportAll" :disabled="!submitItems.length || bulkWorking">导出 .md</button>
         <button v-if="!isEnterpriseTask" @click="copyEdusrcAll" :disabled="!submitItems.length || bulkWorking">复制 EduSRC JSON</button>
         <button v-if="!isEnterpriseTask" @click="exportEdusrcAll" :disabled="!submitItems.length || bulkWorking">导出 reports.json</button>
       </div>
       <div v-if="!submitItems.length" class="empty">还没有通过复审的漏洞</div>
-      <div v-else-if="!filteredSubmit.length" class="empty">没有匹配当前关键词的待提交漏洞</div>
-      <div v-for="f in filteredSubmit" :key="f.id" class="result-row" :class="{ submitted: f.review?.submitted }" @click="openSubmit(f.id)">
+      <div v-else-if="!filteredSubmit.length" class="empty">没有匹配当前关键词的未提交漏洞</div>
+      <div v-for="f in filteredSubmit" :key="f.id" class="result-row"
+           :class="{ submitted: f.review?.submitted, selecting: multiOn('submit') && !f.review?.submitted,
+                     picked: multiOn('submit') && submitChecked.has(f.id) }"
+           @click="rowClick('submit', f.id, !!f.review?.submitted, $event)">
+        <span v-if="multiOn('submit') && !f.review?.submitted" class="row-pick"
+              :class="{ on: submitChecked.has(f.id) }"></span>
         <span class="sev-pill" :class="effectiveSeverity(f)">{{ effectiveSeverity(f) }}</span>
         <div class="rr-main">
-          <div class="rr-title">{{ f.title }} <span v-if="f.review?.submitted" class="tag-done">已提交</span></div>
+          <div class="rr-title">{{ f.title }}</div>
           <div class="meta">{{ f.vuln_type }} · {{ f.target_url }}</div>
           <div class="meta rr-time">发现 {{ fmtLocalTime(f.created_at) }}<template v-if="f.llm_model"> · 模型 {{ f.llm_model }}</template></div>
         </div>
         <span class="score">{{ f.review?.score ?? "-" }}</span>
       </div>
       <button v-if="submitHasMore" class="load-more" @click="loadMoreSubmit" :disabled="submitLoading">
-        {{ submitLoading ? "加载中..." : "加载更多已提交/待提交" }}
+        {{ submitLoading ? "加载中..." : "加载更多已提交/未提交" }}
       </button>
     </div>
 
@@ -2002,7 +2070,7 @@ function parseEventTs(ts) {
         </label>
         <span class="grow"></span>
       </div>
-      <div v-if="!killsweepItems.length" class="empty">{{ autoKillsweep ? "还没有通杀记录。人工复审通过后会自动分析同款系统，失败也会留在这里。" : "还没有通杀记录。本任务已关闭自动通杀，复审通过只进待提交。" }}</div>
+      <div v-if="!killsweepItems.length" class="empty">{{ autoKillsweep ? "还没有通杀记录。人工复审通过后会自动分析同款系统，失败也会留在这里。" : "还没有通杀记录。本任务已关闭自动通杀，复审通过只进未提交。" }}</div>
       <div v-else-if="!filteredKillsweeps.length" class="empty">没有匹配当前关键词的通杀记录</div>
       <div v-for="k in filteredKillsweeps" :key="k.id" class="killsweep-card" :class="{ open: isKillsweepOpen(k.id), failed: k.status === 'failed', running: k.status === 'analyzing' }">
         <button class="ks-summary" type="button" :aria-expanded="isKillsweepOpen(k.id)" @click="toggleKillsweep(k.id)">
@@ -2139,40 +2207,11 @@ function parseEventTs(ts) {
       </button>
     </div>
 
-    <div v-if="willScanOpen" class="drawer-mask trace-mask" @click.self="closeWillScan">
-      <aside class="drawer open will-scan-drawer" role="dialog" aria-modal="true">
-        <div class="drawer-content">
-          <header class="trace-head">
-            <div class="trace-head-main">
-              <div class="eyebrow"><span class="trace-live" :class="{ off: willScanLoading }"></span>WILL SCAN</div>
-              <h3>
-                待挖域名 {{ willScanHosts.length }} 个
-                <small class="ws-sub">· {{ willScanSummary.targets }} 个目标</small>
-              </h3>
-              <p class="trace-meta">queued / scanning 的目标按域名归并，有空闲 worker 时按优先级派发</p>
-            </div>
-            <span class="grow"></span>
-            <button class="copy" type="button" :disabled="!willScanHosts.length" @click="copyWillScan">复制域名清单</button>
-            <button class="close" @click="closeWillScan">×</button>
-          </header>
-          <div v-if="willScanError" class="empty sm">加载失败：{{ willScanError }}</div>
-          <div v-else-if="willScanLoading" class="empty sm">加载中…</div>
-          <div v-else-if="!willScanHosts.length" class="empty sm">当前没有待挖目标。队列已空，或搜集已停止补充。</div>
-          <ul v-else class="will-scan-list">
-            <li v-for="h in willScanHosts" :key="h.host" class="ws-row">
-              <code class="ws-host">{{ h.host }}</code>
-              <span class="ws-badge" :class="h.status">{{ h.status === "scanning" ? "扫描中" : "排队中" }}</span>
-              <span class="ws-count">{{ h.target_count }} 目标</span>
-            </li>
-          </ul>
-        </div>
-      </aside>
-    </div>
-
     <ReportDrawer :finding-id="drawerId" :mode="drawerMode" :src-type="task.src_type"
       @close="drawerId = null" @updated="onDrawerUpdated" @toast="toast" />
 
-    <!-- Worker 执行轨迹抽屉 -->
+    <!-- Worker 执行轨迹抽屉：Teleport 到 body，避免被 <main> 的层叠上下文压到顶栏之下 -->
+    <Teleport to="body">
     <div v-if="traceOpen" class="drawer-mask trace-mask">
       <aside class="drawer open worker-trace-drawer" role="dialog" aria-modal="true">
         <div class="drawer-content">
@@ -2230,6 +2269,7 @@ function parseEventTs(ts) {
         </div>
       </aside>
     </div>
+    </Teleport>
 
     <div v-if="toastMsg" class="toast">{{ toastMsg }}</div>
     </template>

@@ -8,7 +8,17 @@ uvicorn[standard]>=0.27.0
 # 警告：pyppeteer/undetected-chromedriver 等包会无约束拉旧版 websockets，
 # 切勿在容器内安装这些包，否则会降级 websockets 到 <13 导致 uvicorn 崩溃。
 websockets>=13.0
+# CDP ws 反代（/api/cdp-ws-proxy）上游客户端：需自定义 Host 头
+# （Edge 校验握手 Host 必须 localhost；容器经 host.docker.internal 连宿主时
+#  websockets 库无法覆盖 Host 头，aiohttp 可以）。
+aiohttp>=3.9
 sqlalchemy>=2.0.0
 greenlet>=3.0.0
-aiosqlite>=0.19.0
+# 异步驱动（主连接池 / orchestrator / API）
+asyncpg>=0.29
+# 同步驱动：owner_cache 由同步函数在线程内调用，必须用同步连接
+psycopg[binary]>=3.1
 python-multipart>=0.0.9
+
+# 本地 SQLite 模式（未设置 DB_URL 时的默认回退库）
+aiosqlite>=0.19

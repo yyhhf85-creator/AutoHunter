@@ -14,3 +14,7 @@ work/
 frontend/node_modules/
 frontend/dist/
 web/dist/
+release/
+app/data/
+*.tar
+*.zip

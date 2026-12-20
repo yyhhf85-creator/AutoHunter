@@ -1,0 +1,79 @@
+# ============================================================================
+#  AutoHunter · hunt 版 —— 发布版部署编排（用现成镜像，不需要源码 / node / python）
+#  Powered By StanleyNull
+#
+#  用法：
+#    1) 导入镜像：  docker load -i ah-images-<版本>.tar
+#    2) 复制配置：  cp .env.example .env
+#                   至少填 PG_PASSWORD / LLM_API_KEY / AUTOHUNTER_API_TOKEN
+#    3) 启动：      docker compose -f docker-compose.release.yml up -d
+#    4) 打开：      http://localhost:18800
+#
+#  与源码版 docker-compose.yml 的差别：
+#    · 这里是 image: 而不是 build:（不编译，秒起）
+#    · 单服务：没有截图 sidecar，也没有宿主浏览器 CDP 挂载
+# ============================================================================
+services:
+  # PostgreSQL：全部数据（9 张表）。只在内网暴露，不映射宿主端口。
+  postgres:
+    image: postgres:16-alpine
+    container_name: new-ah-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PG_DB:-autohunter}
+      POSTGRES_USER: ${PG_USER:-ah}
+      # 必填：不给就直接起不来，不允许空密码跑起来
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?必须在 .env 里设置 PG_PASSWORD}
+      TZ: Asia/Shanghai
+    command:
+      - postgres
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=3GB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_connections=100
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    shm_size: 256m
+    mem_limit: 1536m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-ah} -d ${PG_DB:-autohunter}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  autohunter:
+    image: autohunter:${AH_VERSION:-latest}
+    container_name: new-autohunter
+    ports:
+      - "${AUTOHUNTER_HOST_PORT:-18800}:18800"
+    env_file:
+      - .env
+    environment:
+      - DB_URL=postgresql+asyncpg://${PG_USER:-ah}:${PG_PASSWORD}@postgres:5432/${PG_DB:-autohunter}
+      - DATA_DIR=/app/data
+      - WORKER_WORK_ROOT=/work
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ah_data:/app/data        # 取证产物 / 运行期文件（DB 在 PG 里，勿删）
+      - ah_work:/work            # worker 临时工作区
+    mem_limit: 5g
+    stop_grace_period: 45s
+    restart: unless-stopped
+
+volumes:
+  ah_data:
+  ah_work:
+  pg_data:

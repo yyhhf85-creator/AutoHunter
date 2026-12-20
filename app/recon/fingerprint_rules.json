@@ -1,0 +1,364 @@
+{
+  "version": 1,
+  "description": "资产测绘指纹库：按关键词 / 正则 / 响应头 / Cookie / 接口路径匹配常见系统、CMS、框架与中间件。新增指纹直接往 rules 里加条目即可。",
+  "rules": [
+    {
+      "id": "wisedu-auth",
+      "name": "金智统一身份认证",
+      "category": "auth",
+      "score": 3,
+      "confidence": "high",
+      "management": true,
+      "keywords": ["/authserver/", "authserver/login", "wisedu", "金智教育", "金智"],
+      "paths": ["/authserver/", "/reader/auth"]
+    },
+    {
+      "id": "cas-sso",
+      "name": "统一身份认证/CAS",
+      "category": "auth",
+      "score": 2,
+      "confidence": "medium",
+      "management": true,
+      "keywords": ["统一身份认证", "统一认证平台", "/cas/login", "caslogin", "/sso/login", "/ids/login", "oauth2/authorize"],
+      "paths": ["/cas/", "/sso/", "/oauth2/authorize"]
+    },
+    {
+      "id": "weaver-ecology",
+      "name": "泛微 e-cology OA",
+      "category": "oa",
+      "score": 3,
+      "confidence": "high",
+      "management": true,
+      "keywords": ["/wui/index.html", "ecology/", "weaver", "泛微"],
+      "paths": ["/wui/", "/weaver/"]
+    },
+    {
+      "id": "seeyon-oa",
+      "name": "致远 OA",
+      "category": "oa",
+      "score": 3,
+      "confidence": "high",
+      "management": true,
+      "keywords": ["/seeyon/", "seeyon", "致远oa", "致远互联"],
+      "paths": ["/seeyon/"]
+    },
+    {
+      "id": "tongda-oa",
+      "name": "通达 OA",
+      "category": "oa",
+      "score": 3,
+      "confidence": "high",
+      "management": true,
+      "keywords": ["通达oa", "td_users", "ispirit", "/general/reportshop"],
+      "paths": ["/general/", "/ispirit/"]
+    },
+    {
+      "id": "landray-ekp",
+      "name": "蓝凌 EKP OA",
+      "category": "oa",
+      "score": 3,
+      "confidence": "high",
+      "management": true,
+      "keywords": ["landray", "蓝凌", "/ekp/"],
+      "paths": ["/ekp/"]
+    },
+    {
+      "id": "zfsoft-edu",
+      "name": "正方教务系统",
+      "category": "edu",
+      "score": 3,
+      "confidence": "high",
+      "management": true,
+      "keywords": ["zfsoft", "jwglxt", "正方软件", "正方教务"],
+      "paths": ["/jwglxt/"]
+    },
+    {
+      "id": "qzdatasoft-edu",
+      "name": "强智教务系统",
+      "category": "edu",
+      "score": 3,
+      "confidence": "high",
+      "management": true,
+      "keywords": ["qzdatasoft", "强智科技", "强智教务", "/jsxsd/"],
+      "paths": ["/jsxsd/"]
+    },
+    {
+      "id": "supwisdom-edu",
+      "name": "树维校园平台",
+      "category": "edu",
+      "score": 2,
+      "confidence": "medium",
+      "management": true,
+      "keywords": ["supwisdom", "树维信息", "树维"],
+      "paths": []
+    },
+    {
+      "id": "ehall-portal",
+      "name": "网上办事大厅/EHall",
+      "category": "portal",
+      "score": 2,
+      "confidence": "medium",
+      "management": true,
+      "keywords": ["/ehall/", "网上办事大厅", "一网通办", "办事大厅"],
+      "paths": ["/ehall/"]
+    },
+    {
+      "id": "sitegroup-cms",
+      "name": "网站群CMS",
+      "category": "cms",
+      "score": 2,
+      "confidence": "high",
+      "keywords": ["集约化网站群", "网站群内容管理", "zbcms", "博杉", "博达网站群", "苏迪网站群", "大汉软件"],
+      "paths": ["/zbcms/"]
+    },
+    {
+      "id": "phpcms",
+      "name": "phpcms",
+      "category": "cms",
+      "score": 1,
+      "confidence": "medium",
+      "keywords": ["phpcms", "statics/css"],
+      "paths": []
+    },
+    {
+      "id": "dedecms",
+      "name": "dedecms",
+      "category": "cms",
+      "score": 1,
+      "confidence": "medium",
+      "keywords": ["dedecms", "/dede/", "templets/"],
+      "paths": ["/dede/"]
+    },
+    {
+      "id": "wordpress",
+      "name": "wordpress",
+      "category": "cms",
+      "score": 1,
+      "confidence": "high",
+      "keywords": ["wp-content", "wp-includes", "wp-json"],
+      "paths": ["/wp-content/", "/wp-json/"]
+    },
+    {
+      "id": "discuz",
+      "name": "discuz",
+      "category": "cms",
+      "score": 1,
+      "confidence": "high",
+      "keywords": ["discuz", "forum.php", "static/image/common"],
+      "paths": []
+    },
+    {
+      "id": "ruoyi",
+      "name": "ruoyi",
+      "category": "framework",
+      "score": 2,
+      "confidence": "high",
+      "management": true,
+      "keywords": ["ruoyi", "若依", "prod-api", "captchaimage"],
+      "paths": ["/prod-api/"]
+    },
+    {
+      "id": "jeecg",
+      "name": "jeecg",
+      "category": "framework",
+      "score": 1,
+      "confidence": "medium",
+      "management": true,
+      "keywords": ["jeecg", "jeecg-boot"],
+      "paths": []
+    },
+    {
+      "id": "blade",
+      "name": "blade",
+      "category": "framework",
+      "score": 1,
+      "confidence": "medium",
+      "management": true,
+      "keywords": ["blade-auth", "bladex"],
+      "paths": []
+    },
+    {
+      "id": "thinkphp",
+      "name": "thinkphp",
+      "category": "framework",
+      "score": 1,
+      "confidence": "medium",
+      "keywords": ["thinkphp", "index.php?s="],
+      "paths": []
+    },
+    {
+      "id": "swagger",
+      "name": "swagger",
+      "category": "api_docs",
+      "score": 2,
+      "confidence": "high",
+      "keywords": ["swagger-ui", "swagger-resources", "knife4j", "/v2/api-docs", "/v3/api-docs"],
+      "paths": ["/v2/api-docs", "/v3/api-docs", "/swagger-ui", "/swagger-resources"]
+    },
+    {
+      "id": "springboot",
+      "name": "Spring Boot",
+      "category": "framework",
+      "score": 1,
+      "confidence": "medium",
+      "keywords": ["whitelabel error page", "spring-boot", "org.springframework"],
+      "regex": []
+    },
+    {
+      "id": "shiro",
+      "name": "Apache Shiro",
+      "category": "framework",
+      "score": 2,
+      "confidence": "high",
+      "cookies": ["rememberme="]
+    },
+    {
+      "id": "nacos",
+      "name": "Nacos",
+      "category": "middleware",
+      "score": 3,
+      "confidence": "high",
+      "keywords": ["nacos"],
+      "paths": ["/nacos/"]
+    },
+    {
+      "id": "druid",
+      "name": "Druid 监控",
+      "category": "middleware",
+      "score": 3,
+      "confidence": "high",
+      "keywords": ["druid/index.html", "druid/login.html", "druid/websession"],
+      "paths": ["/druid/"]
+    },
+    {
+      "id": "actuator",
+      "name": "Spring Actuator",
+      "category": "middleware",
+      "score": 2,
+      "confidence": "medium",
+      "keywords": ["/actuator", "actuator/env"],
+      "paths": ["/actuator"]
+    },
+    {
+      "id": "jenkins",
+      "name": "Jenkins",
+      "category": "devops",
+      "score": 3,
+      "confidence": "high",
+      "keywords": ["jenkins"],
+      "headers": {"x-jenkins": ["."]}
+    },
+    {
+      "id": "gitlab",
+      "name": "GitLab",
+      "category": "devops",
+      "score": 3,
+      "confidence": "high",
+      "keywords": ["gitlab"]
+    },
+    {
+      "id": "grafana",
+      "name": "Grafana",
+      "category": "devops",
+      "score": 2,
+      "confidence": "high",
+      "keywords": ["grafana"]
+    },
+    {
+      "id": "zabbix",
+      "name": "Zabbix",
+      "category": "devops",
+      "score": 2,
+      "confidence": "high",
+      "keywords": ["zabbix"]
+    },
+    {
+      "id": "phpmyadmin",
+      "name": "phpMyAdmin",
+      "category": "db_admin",
+      "score": 2,
+      "confidence": "high",
+      "keywords": ["phpmyadmin"],
+      "paths": ["/phpmyadmin/"]
+    },
+    {
+      "id": "elasticsearch",
+      "name": "Elasticsearch",
+      "category": "db_admin",
+      "score": 2,
+      "confidence": "medium",
+      "keywords": ["\"cluster_name\"", "you know, for search", "elasticsearch"]
+    },
+    {
+      "id": "solr",
+      "name": "Apache Solr",
+      "category": "middleware",
+      "score": 2,
+      "confidence": "medium",
+      "keywords": ["solr/admin", "solr/#/"],
+      "paths": ["/solr/"]
+    },
+    {
+      "id": "tomcat",
+      "name": "Tomcat",
+      "category": "middleware",
+      "score": 1,
+      "confidence": "high",
+      "keywords": ["apache tomcat", "tomcat manager"],
+      "headers": {"server": ["tomcat"]}
+    },
+    {
+      "id": "weblogic",
+      "name": "WebLogic",
+      "category": "middleware",
+      "score": 3,
+      "confidence": "high",
+      "keywords": ["weblogic", "console/login/loginform.jsp"]
+    },
+    {
+      "id": "baota",
+      "name": "宝塔面板",
+      "category": "devops",
+      "score": 2,
+      "confidence": "high",
+      "keywords": ["宝塔", "bt-panel", "bt.cn"],
+      "paths": ["/bt-panel"]
+    },
+    {
+      "id": "yonyou-nc",
+      "name": "用友 NC",
+      "category": "erp",
+      "score": 3,
+      "confidence": "high",
+      "management": true,
+      "keywords": ["用友", "yonyou", "/nc/"],
+      "paths": ["/nc/"]
+    },
+    {
+      "id": "kingdee",
+      "name": "金蝶",
+      "category": "erp",
+      "score": 3,
+      "confidence": "medium",
+      "management": true,
+      "keywords": ["金蝶", "kingdee"]
+    },
+    {
+      "id": "inspur",
+      "name": "浪潮",
+      "category": "erp",
+      "score": 2,
+      "confidence": "medium",
+      "management": true,
+      "keywords": ["浪潮", "inspur"]
+    },
+    {
+      "id": "sangfor",
+      "name": "深信服",
+      "category": "security",
+      "score": 2,
+      "confidence": "medium",
+      "keywords": ["深信服", "sangfor"]
+    }
+  ]
+}

@@ -237,27 +237,21 @@ def _runtime_parts(task: Task) -> tuple[dict, dict]:
 
 
 def _public_fofa_config(task: Task) -> dict:
+    """Hunter 不再自带测绘：这里只透出目标接入进度（来自资产测绘库的入队状态）。"""
     cfg = dict(task.fofa_config or {})
-    eff = resolve_engine_config(task)
     return {
-        "engine": eff.get("engine", "fofa"),
-        "base_url": eff["base_url"],
-        "max_pages": eff["max_pages"],
-        "page_size": eff["page_size"],
-        "intent_mode": eff["intent_mode"],
-        "key_set": bool(eff["key"]),
+        "engine": "",
+        "base_url": "",
+        "max_pages": 0,
+        "page_size": 0,
+        "intent_mode": "",
+        "key_set": False,
         "skip_site_recon": bool(cfg.get("skip_site_recon")),
         "current_query": cfg.get("current_query", ""),
         "cursor": cfg.get("cursor", 0),
         "collector_phase": cfg.get("collector_phase", ""),
         "collector_phase_text": cfg.get("collector_phase_text", ""),
-        "last_target_filter_total": cfg.get("last_target_filter_total", 0),
-        "last_target_filter_evaluated": cfg.get("last_target_filter_evaluated", 0),
-        "last_skipped_filter": cfg.get("last_skipped_filter", 0),
-        "leak_roots_total": cfg.get("leak_roots_total", 0),
-        "leak_roots_done": cfg.get("leak_roots_done", 0),
-        "leak_hits": cfg.get("leak_hits", 0),
-        "leak_targets": cfg.get("leak_targets", 0),
+        "last_pool_added": cfg.get("last_pool_added", 0),
     }
 
 
@@ -273,12 +267,11 @@ def _dump_auth_bindings(items) -> list[dict]:
             "password": str(d.get("password") or "").strip(),
             "cookie": str(d.get("cookie") or "").strip(),
             "authorization": str(d.get("authorization") or "").strip(),
-            "headers": str(d.get("headers") or "").strip(),
             "login_url": str(d.get("login_url") or "").strip(),
             "raw": str(d.get("raw") or "").strip(),
             "note": str(d.get("note") or "").strip(),
         }
-        if not any(row[k] for k in ("username", "password", "cookie", "authorization", "headers", "raw")):
+        if not any(row[k] for k in ("username", "password", "cookie", "authorization", "raw")):
             continue
         out.append(row)
     return out
@@ -301,7 +294,9 @@ def _task_to_dto(t: Task, stats: TaskStats | None = None,
     return TaskResponse(
         id=t.id, name=_observer_task_name(t.name, t.id) if observer else t.name, status=t.status, src_type=t.src_type,
         vuln_types=t.vuln_types or [], target_source=t.target_source,
-        engine=t.engine or "", fofa_query="" if observer else t.fofa_query, concurrency=t.concurrency,
+        engine="", fofa_query="" if observer else t.fofa_query,
+        recon_job_id="" if observer else (getattr(t, "recon_job_id", "") or ""),
+        concurrency=t.concurrency,
         deepen_cap=clamp_deepen_cap(getattr(t, "deepen_cap", None)),
         auto_killsweep=getattr(t, "auto_killsweep", True) is not False,
         src_rules="" if observer else (t.src_rules or ""),
@@ -362,7 +357,7 @@ async def _compute_stats(session: AsyncSession, task_id: str) -> TaskStats:
             stats.ignored += cnt
         elif verdict == "deepen":
             stats.deepen += cnt
-        if verdict == "accepted" and user_status == "pending":
+        if verdict == "accepted" and user_status == "pending" and not submitted:
             stats.review_pending += cnt
         if user_status == "passed" and not submitted:
             stats.submit_ready += cnt
@@ -410,45 +405,40 @@ async def _compute_stats(session: AsyncSession, task_id: str) -> TaskStats:
             Target.task_id == task_id, Target.host != "",
         )
     )).scalar() or 0
-    # 已检查主机 = 有完成记录、且当前没有在队列/扫描中的主机。
-    # 在 SQL 里做差集，不要把几万个 host 拉进进程；看板每 2.5 秒会打一次这个统计。
-    finished_hosts = (
-        select(Target.host)
-        .where(
-            Target.task_id == task_id,
-            Target.host != "",
-            Target.status.in_(_FINISHED_STATUSES),
-        )
-        .distinct()
-    )
-    open_hosts = (
-        select(Target.host)
-        .where(
-            Target.task_id == task_id,
-            Target.host != "",
-            Target.status.in_(_OPEN_STATUSES),
-        )
-        .distinct()
-    )
-    stats.hosts_checked = (await session.execute(
-        select(func.count()).select_from(finished_hosts.except_(open_hosts).subquery())
-    )).scalar() or 0
+    open_hosts = {
+        h for (h,) in (await session.execute(
+            select(Target.host).where(
+                Target.task_id == task_id,
+                Target.host != "",
+                Target.status.in_(_OPEN_STATUSES),
+            ).distinct()
+        )).all() if h
+    }
+    finished_hosts = {
+        h for (h,) in (await session.execute(
+            select(Target.host).where(
+                Target.task_id == task_id,
+                Target.host != "",
+                Target.status.in_(_FINISHED_STATUSES),
+            ).distinct()
+        )).all() if h
+    }
+    stats.hosts_checked = len(finished_hosts - open_hosts)
     stats.checked = (stats.done or 0) + (stats.dead or 0)
     return stats
 
 
 @router.post("", response_model=TaskResponse)
 async def create_task(req: CreateTaskRequest, session: AsyncSession = Depends(get_session)):
-    if req.target_source not in {"fofa", "manual", "both", "site"}:
-        raise HTTPException(400, "target_source 必须是 fofa/manual/both/site")
-    engine_name = req.engine or ""
-    # 引擎配置：合并 engine_config 和向后兼容的 fofa_config
-    fofa_cfg = req.fofa_config.model_dump(exclude_defaults=True) if req.fofa_config else {}
-    eng_cfg = req.engine_config.model_dump(exclude_defaults=True) if req.engine_config else {}
-    if engine_name and engine_name != "fofa" and eng_cfg.get("key"):
-        fofa_cfg["key"] = eng_cfg["key"]
-    if eng_cfg.get("base_url"):
-        fofa_cfg["base_url"] = eng_cfg["base_url"]
+    target_source = (req.target_source or "pool").strip().lower()
+    if target_source == "fofa":
+        target_source = "pool"  # 兼容旧客户端：target_source=fofa 一律视为从测绘资产库取目标
+    if target_source not in {"pool", "manual", "both", "site"}:
+        raise HTTPException(400, "target_source 必须是 pool/manual/both/site")
+    engine_name = ""
+    # 资产测绘已拆到独立 Agent：Hunter 只保留目标接入相关的非敏感配置（不接收任何测绘 Key）
+    raw_fc = req.fofa_config.model_dump(exclude_defaults=True) if req.fofa_config else {}
+    fofa_cfg = {k: v for k, v in raw_fc.items() if k in ("skip_site_recon", "allow_duplicate_hosts")}
     inherit_global = req.model_config_data.inherit_global
     raw_providers = list(req.model_config_data.providers or [])
     has_providers = bool(raw_providers)
@@ -483,8 +473,9 @@ async def create_task(req: CreateTaskRequest, session: AsyncSession = Depends(ge
         model_config["inherit_global"] = False
     task = Task(
         name=req.name, src_type=normalize_src_type(req.src_type), vuln_types=req.vuln_types,
-        src_rules=req.src_rules, target_source=req.target_source,
-        engine=engine_name, fofa_query=req.fofa_query,
+        src_rules=req.src_rules, target_source=target_source,
+        engine=engine_name, fofa_query="",
+        recon_job_id=(req.recon_job_id or "").strip()[:32],
         manual_targets=clean_manual_target_list(req.manual_targets or []),
         auth_bindings=_dump_auth_bindings(req.auth_bindings),
         model_config_json=model_config,
@@ -743,11 +734,14 @@ async def update_task(task_id: str, req: UpdateTaskRequest, session: AsyncSessio
     if req.src_rules is not None:
         task.src_rules = req.src_rules
     if req.target_source is not None:
-        if req.target_source not in {"fofa", "manual", "both", "site"}:
-            raise HTTPException(400, "target_source 必须是 fofa/manual/both/site")
-        task.target_source = req.target_source
-    if req.engine is not None:
-        task.engine = req.engine
+        ts = (req.target_source or "").strip().lower()
+        if ts == "fofa":
+            ts = "pool"
+        if ts not in {"pool", "manual", "both", "site"}:
+            raise HTTPException(400, "target_source 必须是 pool/manual/both/site")
+        task.target_source = ts
+    if req.recon_job_id is not None:
+        task.recon_job_id = (req.recon_job_id or "").strip()[:32]
     if req.manual_targets is not None:
         task.manual_targets = clean_manual_target_list(req.manual_targets)
     if req.auth_bindings is not None:
@@ -843,39 +837,14 @@ async def update_task(task_id: str, req: UpdateTaskRequest, session: AsyncSessio
                     cfg.pop("prompt_version", None)
         task.model_config_json = cfg
 
-    if req.engine_config is not None:
-        ec_patch = req.engine_config.model_dump(exclude_unset=True)
-        ec_cfg = dict(task.fofa_config or {})
-        if "key" in ec_patch and str(ec_patch.get("key") or "").strip():
-            ec_cfg["key"] = str(ec_patch["key"]).strip()
-        if "base_url" in ec_patch and ec_patch["base_url"] is not None:
-            ec_cfg["base_url"] = ec_patch["base_url"]
-        task.fofa_config = ec_cfg
-
     if req.fofa_config is not None:
         patch = req.fofa_config.model_dump(exclude_unset=True)
         cfg = dict(task.fofa_config or {})
-        if "key" in patch and str(patch.get("key") or "").strip():
-            cfg["key"] = str(patch["key"]).strip()
-        if "base_url" in patch and patch["base_url"] is not None:
-            cfg["base_url"] = str(patch["base_url"]).strip()
-        if "max_pages" in patch and patch["max_pages"] is not None:
-            cfg["max_pages"] = max(1, min(int(patch["max_pages"]), 200))
-        if "page_size" in patch and patch["page_size"] is not None:
-            cfg["page_size"] = max(1, min(int(patch["page_size"]), 1000))
-        if "intent_mode" in patch and patch["intent_mode"] is not None:
-            intent_mode = str(patch["intent_mode"]).strip()
-            if intent_mode not in {"", "syntax", "intent"}:
-                raise HTTPException(400, "intent_mode 必须是空/syntax/intent")
-            cfg["intent_mode"] = intent_mode
-        if req.fofa_query is not None and req.fofa_query != old_query:
-            # 与上方 fofa_query 变更清理保持一致（可能已被清过，幂等）
-            cfg.pop("current_query", None)
-            cfg["cursor"] = 0
-            cfg["history"] = []
-            cfg.pop("empty_streak", None)
-            cfg.pop("empty_query_streak", None)
-            cfg.pop("fofa_exhausted", None)
+        # 仅保留与目标接入/单站路线相关的开关；测绘 Key/页数等配置已迁到测绘 Agent
+        if "skip_site_recon" in patch and patch["skip_site_recon"] is not None:
+            cfg["skip_site_recon"] = bool(patch["skip_site_recon"])
+        if "allow_duplicate_hosts" in patch and patch["allow_duplicate_hosts"] is not None:
+            cfg["allow_duplicate_hosts"] = bool(patch["allow_duplicate_hosts"])
         task.fofa_config = cfg
 
     await session.commit()
@@ -1131,62 +1100,25 @@ async def list_targets(task_id: str, request: Request, status: str | None = None
     } for t in rows]
 
 
-@router.get("/{task_id}/hosts/summary")
-async def hosts_summary(task_id: str, session: AsyncSession = Depends(get_session)):
-    """待挖规模：去重域名数、目标数、正在扫描的目标数。一条聚合，给看板按钮用。
-
-    按钮如果用排队目标数、抽屉列去重域名，会出现「外面 109、里面 18」。
-    思路来自 jacketser：https://github.com/StanleyNull/AutoHunter/pull/95
-    """
-    task = await session.get(Task, task_id)
-    if not task:
-        raise HTTPException(404, "任务不存在")
-    row = (await session.execute(
-        select(
-            func.count(func.distinct(
-                func.coalesce(func.nullif(Target.host, ""), Target.url)
-            )),
-            func.count(),
-            func.count(case((Target.status.in_(("assigned", "scanning")), 1))),
-        ).where(
-            Target.task_id == task_id,
-            Target.status.in_(("queued", "assigned", "scanning")),
-        )
-    )).one()
-    return {
-        "hosts": int(row[0] or 0),
-        "targets": int(row[1] or 0),
-        "scanning_targets": int(row[2] or 0),
-    }
-
-
 @router.get("/{task_id}/hosts")
 async def list_hosts(
     task_id: str,
     request: Request,
     checked_only: bool = True,
-    will_scan: bool = False,
     limit: int = 500,
     session: AsyncSession = Depends(get_session),
 ):
-    """按独立网站聚合目标。默认只返回已扫完（无待跑/待深挖）的站。
-
-    will_scan=True：只取 queued/assigned/scanning。过滤放在 SQL 里，
-    否则先把全体 host 截到 2000 再筛，大任务会漏掉真正待挖的域名。
-    """
+    """按独立网站聚合目标。默认只返回已扫完（无待跑/待深挖）的站。"""
     task = await session.get(Task, task_id)
     if not task:
         raise HTTPException(404, "任务不存在")
-    if will_scan:
-        checked_only = False
-    q = select(
-        Target.host, Target.url, Target.title, Target.school, Target.org,
-        Target.status, Target.verdict, Target.deepen_count,
-        Target.updated_at, Target.created_at, Target.priority_score,
-    ).where(Target.task_id == task_id)
-    if will_scan:
-        q = q.where(Target.status.in_(("queued", "assigned", "scanning")))
-    rows = (await session.execute(q)).all()
+    rows = (await session.execute(
+        select(
+            Target.host, Target.url, Target.title, Target.school, Target.org,
+            Target.status, Target.verdict, Target.deepen_count,
+            Target.updated_at, Target.created_at, Target.priority_score,
+        ).where(Target.task_id == task_id)
+    )).all()
     grouped: dict[str, list] = {}
     for t in rows:
         key = (t.host or "").strip() or (t.url or "").strip()

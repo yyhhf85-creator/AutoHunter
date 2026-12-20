@@ -1,27 +1,79 @@
+# Docker Compose 项目名固定（目录名带空格也能正常 compose）
+name: new-autohunter
 # ============================================================================
-#  AutoHunter  ——  AI 自主漏洞挖掘平台
+#  AutoHunter · hunt 版 —— 只管挖 / 审 / 通杀（不接任何提交平台、不截图取证）
 #  Powered By StanleyNull
-#  一键启动：  cp .env.example .env  &&  编辑 .env 填 LLM_API_KEY  &&  docker compose up -d --build
-#  或直接运行引导脚本：  bash scripts/install.sh
+#  一键启动：  cp .env.example .env  &&  编辑 .env 填 LLM_API_KEY + PG_PASSWORD
+#             && docker compose up -d --build
 # ============================================================================
 services:
+  # PostgreSQL：替代原 SQLite。写并发不再排队，20 个 worker 同时落库不互相阻塞。
+  postgres:
+    image: postgres:16-alpine
+    container_name: new-ah-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PG_DB:-autohunter}
+      POSTGRES_USER: ${PG_USER:-ah}
+      # 必填：不给就直接起不来，不允许空密码跑起来
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?必须在 .env 里设置 PG_PASSWORD}
+      TZ: Asia/Shanghai
+    command:
+      - postgres
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=3GB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_connections=100
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    shm_size: 256m
+    mem_limit: 1536m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-ah} -d ${PG_DB:-autohunter}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
   autohunter:
     build: .
     image: autohunter:latest
-    container_name: autohunter
+    container_name: new-autohunter
     ports:
       # 宿主机端口:容器端口。改宿主机端口：在 .env 里设 AUTOHUNTER_HOST_PORT
       - "${AUTOHUNTER_HOST_PORT:-18800}:18800"
     env_file:
       - .env
     environment:
-      - DB_PATH=/app/data/autohunter.db
+      - DB_URL=postgresql+asyncpg://${PG_USER:-ah}:${PG_PASSWORD}@postgres:5432/${PG_DB:-autohunter}
       - WORKER_WORK_ROOT=/work
+    # Linux 上 host.docker.internal 需要显式映射（否则解析不到，LLM 直接连不上）
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
-      - ah_data:/app/data        # SQLite + 证据持久化（重启恢复依赖，勿删）
+      - ah_data:/app/data        # 取证产物 / 运行期文件（DB 已迁到 PG，勿删）
       - ah_work:/work            # worker 临时工作区
+      # 油猴滑块 solver：只读挂载宿主 Edge 的 CDP 端口文件（DevToolsActivePort）
+      # Windows 路径如需换 Chrome，改这条；文件随浏览器启动自动更新内容
+      - ${CDP_PORT_FILE:-/dev/null}:/app/data/cdp/DevToolsActivePort:ro
+    mem_limit: 5g
+    stop_grace_period: 45s       # 给当前请求/落库留收尾时间
     restart: unless-stopped      # 崩溃自动重启，从 DB 恢复任务状态
 
 volumes:
   ah_data:
   ah_work:
+  pg_data:

@@ -91,30 +91,21 @@ const STATUS_LABEL = {
 function taskModeLabel(t) {
   return t?.src_type === "enterprise" ? "企业SRC" : "EduSRC";
 }
-function engineLabel(engine) {
-  return {
-    fofa: "FOFA",
-    quake: "360 Quake",
-    hunter: "Hunter",
-    zoomeye: "ZoomEye",
-    shodan: "Shodan",
-    censys: "Censys",
-  }[engine] || engine || "";
-}
 function targetSourceLabel(t) {
   const source = t?.target_source;
-  const eng = engineLabel(t?.engine);
   if (source === "manual") return "手动清单";
   if (source === "site") return "单站协作";
-  if (source === "both") return eng ? `${eng}+手动` : "测绘+手动";
-  if (source === "fofa") return eng || "测绘搜集";
+  if (source === "both") return "测绘库+手动";
+  if (source === "pool" || source === "fofa") return "资产测绘库";
   return source || "-";
 }
 function taskScopeText(t) {
   if (t?.target_source === "site") {
     return t.fofa_query || t.manual_targets?.[0] || "单站协作";
   }
-  return t?.fofa_query || "手动清单";
+  if (t?.target_source === "pool") return "从资产测绘库取目标 · 按评分排序，高分优先";
+  if (t?.target_source === "both") return "资产测绘库 + 手动清单";
+  return t?.manual_targets?.[0] || "手动清单";
 }
 
 const hasRunning = computed(() => tasks.value.some((t) => t.status === "running"));
@@ -300,7 +291,7 @@ watch(hasRunning, () => syncPoller());
                 :title="`${t.pending_user_review} 个漏洞待复审`">{{ t.pending_user_review }}</span>
           <div class="task-card-meta">
             <span class="badge" :class="t.status">{{ STATUS_LABEL[t.status] || t.status }}</span>
-            <span class="meta">{{ taskModeLabel(t) }} · {{ targetSourceLabel(t) }} · 并发 {{ t.concurrency }} · 自动深挖 ×{{ t.deepen_cap ?? 2 }}</span>
+            <span class="meta">{{ taskModeLabel(t) }} · {{ targetSourceLabel(t) }} · 并发 {{ t.concurrency }} · 深挖 ×{{ t.deepen_cap ?? 2 }}</span>
           </div>
           <div class="meta task-query">{{ taskScopeText(t) }}</div>
         </div>
@@ -320,6 +311,7 @@ watch(hasRunning, () => syncPoller());
     </div>
     <TaskEditModal :open="editOpen" :task="editingTask" @close="closeEdit" @saved="onSaved" />
 
+    <Teleport to="body">
     <div v-if="delTarget" class="modal-mask" @click.self="cancelDelete">
       <div class="modal-card del-modal" role="dialog" aria-modal="true">
         <h3 class="del-title">删除任务</h3>
@@ -344,5 +336,6 @@ watch(hasRunning, () => syncPoller());
         </div>
       </div>
     </div>
+    </Teleport>
   </section>
 </template>

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, nextTick } from "vue";
+import { ref, computed, watch, nextTick, defineAsyncComponent } from "vue";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { api, canWrite, isReadonly } from "../api.js";
@@ -7,8 +7,11 @@ import { copyText } from "../clipboard.js";
 import { CONF, buildEdusrcToolReport, buildReportMd, effectiveSeverity } from "../report.js";
 import { fmtLocalTime } from "../format.js";
 
+
 const props = defineProps({ findingId: String, mode: String, srcType: String }); // mode: view | review | submit | rejected | archived
 const emit = defineEmits(["close", "updated", "toast"]);
+
+const view = ref("report");
 
 const f = ref(null);
 const editing = ref(false);
@@ -107,7 +110,7 @@ async function decide(status) {
       user_status: status, user_severity: userSeverity.value, user_notes: userNotes.value,
     });
     emit("toast", status === "passed"
-      ? `已通过 → 进入待提交${res.killsweep_triggered ? "，通杀已启动" : ""}${res.killsweep_skipped_reason ? `，${res.killsweep_skipped_reason}` : ""}`
+      ? `已通过 → 进入未提交${res.killsweep_triggered ? "，通杀已启动" : ""}${res.killsweep_skipped_reason ? `，${res.killsweep_skipped_reason}` : ""}`
       : "已驳回");
     emit("updated");
     emit("close");
@@ -309,12 +312,15 @@ async function askAssistant(preset = "") {
 </script>
 
 <template>
+  <!-- Teleport 到 body：不然浮层会被 <main> 的层叠上下文关住（壁纸模式下 main 有 z-index:1），
+       抽屉顶部工具条会被顶栏 z-index:30 压住。 -->
+  <Teleport to="body">
   <div class="drawer" :class="{ open: !!findingId }">
     <div v-if="f" class="drawer-content">
       <div class="md-toolbar">
         <button class="copy" @click="copyMd">复制 Markdown</button>
-        <button v-if="!isEnterprise" class="copy" @click="copyEdusrcJson">复制 EduSRC JSON</button>
-        <button v-if="mode === 'review' && !readonly" @click="editing = !editing">{{ editing ? "预览" : "编辑内容" }}</button>
+        <button class="copy" @click="copyEdusrcJson">复制 EduSRC JSON</button>
+        <button v-if="mode === 'review' && !readonly" @click="editing = !editing; view = 'report'">{{ editing ? "预览" : "编辑内容" }}</button>
         <span class="sev-pill" :class="effSev">{{ effSev }}</span>
         <span class="grow"></span>
         <button class="close" @click="emit('close')">×</button>
@@ -447,13 +453,13 @@ async function askAssistant(preset = "") {
           </div>
           <div class="rb-btns">
             <button class="deep" @click="deepenOpen = !deepenOpen">+ 继续深挖</button>
-            <button class="ok" @click="decide('passed')">✓ 通过（进待提交）</button>
+            <button class="ok" @click="decide('passed')">✓ 通过（进未提交）</button>
             <button class="no" @click="decide('rejected')">✕ 不通过</button>
           </div>
         </div>
       </div>
 
-      <!-- 待提交操作栏 -->
+      <!-- 未提交操作栏 -->
       <div v-if="mode === 'submit' && !f.review?.submitted && !readonly" class="review-bar">
         <button class="ok" @click="markSubmitted">标记为已提交</button>
       </div>
@@ -498,4 +504,7 @@ async function askAssistant(preset = "") {
     </div>
   </div>
   <div v-if="findingId" class="drawer-mask" @click="emit('close')"></div>
+  </Teleport>
 </template>
+
+

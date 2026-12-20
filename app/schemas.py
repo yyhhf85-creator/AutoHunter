@@ -63,6 +63,8 @@ class Finding(BaseModel):
     affected_scope: str = Field("", description="影响面，如可获取的数据量/权限")
     kill_chain: list[ChainStep] = Field(default_factory=list, description="攻击链路：按时间顺序记录怎么一步步打下来的（侦察→定位→利用→取证）")
     self_check: SelfCheck = Field(default_factory=SelfCheck)
+    # ---- 取证截图关联（模块 B 补丁）：系统自动填充，模型不用管 ----
+    evidence_cache_keys: list[str] = Field(default_factory=list, description="http_request/run_shell 真跑过的请求与命令的缓存键（sha1[:16]），供复现会话取旁证")
 
 
 class WorkerResult(BaseModel):

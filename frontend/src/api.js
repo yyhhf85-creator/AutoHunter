@@ -280,6 +280,36 @@ async function uploadBackup(file, includeWork) {
   catch { return { ok: true, message: text }; }
 }
 
+/**
+ * 宽容版请求：4xx/5xx 也把 JSON 交回调用方，便于调用方自己翻译错误。
+ * 401 仍走令牌弹窗；403 仍抛（只读令牌）。
+ */
+async function reqSoft(method, url, body, retriedAuth = false) {
+  const opt = { method, headers: {} };
+  const token = apiToken();
+  if (token) opt.headers["X-Autohunter-Token"] = token;
+  if (body !== undefined) {
+    opt.headers["Content-Type"] = "application/json";
+    opt.body = JSON.stringify(body);
+  }
+  const res = await fetch(base + url, opt);
+  const text = await res.text();
+  if (res.status === 401 && !retriedAuth) {
+    const newToken = await openTokenModal("auth");
+    if (newToken) {
+      setApiToken(newToken);
+      await loadAuthRole();
+      return reqSoft(method, url, body, true);
+    }
+  }
+  if (res.status === 403) throw new Error("只读令牌不允许此操作");
+  let parsed = null;
+  try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
+  if (parsed && typeof parsed === "object") return parsed;
+  if (!res.ok) throw new Error(`${res.status} ${text}`);
+  return parsed === null ? text : parsed;
+}
+
 export const api = {
   listTasks: () => req("GET", "/api/tasks"),
   createTask: (data) => req("POST", "/api/tasks", data),
@@ -304,7 +334,6 @@ export const api = {
     req("GET", `/api/tasks/${id}/rejected${qs({ q, ...opts })}`),
   archivedList: (id, q, opts = {}) => req("GET", `/api/tasks/${id}/archived${qs({ q, ...opts })}`),
   restoreArchived: (id) => req("POST", `/api/results/${id}/restore`),
-  hostsSummary: (taskId) => req("GET", `/api/tasks/${taskId}/hosts/summary`),
   listTaskHosts: (taskId, opts = {}) =>
     req("GET", `/api/tasks/${taskId}/hosts${qs(opts)}`),
   skipTarget: (taskId, targetId) => req("POST", `/api/tasks/${taskId}/targets/${targetId}/skip`),
@@ -319,7 +348,7 @@ export const api = {
     req("POST", `/api/tasks/${taskId}/killsweeps/${killsweepId}/invalidate`, { reason }),
   retryKillsweep: (taskId, killsweepId) =>
     req("POST", `/api/tasks/${taskId}/killsweeps/${killsweepId}/retry`),
-  finding: (id, opts = {}) => req("GET", `/api/findings/${id}${qs(opts)}`),
+  finding: (id) => req("GET", `/api/findings/${id}`),
   reportAssistantStream: (id, message, onEvent, signal) =>
     streamSSE(`/api/findings/${id}/assistant/stream`, { message }, onEvent, false, signal),
   userReview: (id, data) => req("PATCH", `/api/results/${id}`, data),
@@ -338,8 +367,6 @@ export const api = {
   workdirStats: () => req("GET", "/api/settings/workdir/stats"),
   workdirCleanup: (retentionDays) =>
     req("POST", `/api/settings/workdir/cleanup${qs({ retention_days: retentionDays, dry_run: false })}`),
-  tmpCleanup: (retentionDays) =>
-    req("POST", `/api/settings/workdir/tmp-cleanup${qs({ retention_days: retentionDays, dry_run: false })}`),
   backupStatus: () => req("GET", "/api/backup/status"),
   backupSnapshot: () => req("POST", "/api/backup/snapshot"),
   downloadBackupExport: (includeWork = false) =>
@@ -380,6 +407,24 @@ export const api = {
   // 一键更新
   checkUpdate: () => req("GET", "/api/update/check"),
   runUpdate: () => req("POST", "/api/update/run"),
+
+  // 资产测绘 Agent
+  reconConfig: () => req("GET", "/api/recon/config"),
+  reconSaveConfig: (data) => req("PUT", "/api/recon/config", data),
+  reconTasks: () => req("GET", "/api/recon/tasks"),
+  reconUpdateTask: (id, data) => req("PATCH", `/api/recon/tasks/${id}`, data),
+  reconHealth: () => req("GET", "/api/recon/health"),
+  reconCreateTask: (data) => req("POST", "/api/recon/tasks", data),
+  reconStartTask: (id) => req("POST", `/api/recon/tasks/${id}/start`),
+  reconPauseTask: (id) => req("POST", `/api/recon/tasks/${id}/pause`),
+  reconDeleteTask: (id) => req("DELETE", `/api/recon/tasks/${id}`),
+  reconOverview: () => req("GET", "/api/recon/overview"),
+  reconAssets: (opts = {}) => req("GET", `/api/recon/assets${qs(opts)}`),
+  reconAsset: (id) => req("GET", `/api/recon/assets/${id}`),
+  reconAudit: (id, action, note = "") => req("POST", `/api/recon/assets/${id}/audit`, { action, note }),
+  reconBatchAudit: (ids, action, note = "") => req("POST", "/api/recon/assets/batch_audit", { ids, action, note }),
+
+  evidenceUrl: () => "",
 };
 
 export function wsUrl(taskId) {

@@ -17,7 +17,8 @@ from fastapi import Request
 _TOKEN_ENV = "AUTOHUNTER_API_TOKEN"
 _READ_TOKEN_ENV = "AUTOHUNTER_READ_TOKEN"
 _OBSERVER_TOKEN_ENV = "AUTOHUNTER_OBSERVER_TOKEN"
-_AUTH_EXEMPT_PATHS = {"/api/auth/status", "/health", "/favicon.svg", "/favicon.ico"}
+_AUTH_EXEMPT_PATHS = {"/api/auth/status", "/health", "/favicon.svg", "/favicon.ico",
+                      "/api/cdp-ws"}   # 油猴 solver 需要免 Token 拿 ws 地址（本机 only，CSP 同源）
 # /dpskapi 是本机 ds2api（LLM 代理/管理台）的反代。默认纳入鉴权，避免未授权者
 # 白嫖 LLM 算力或直连内网 ds2api 管理面。如需把它当公开 LLM 网关，
 # 显式设置 DS2API_PROXY_PUBLIC=1 放行。

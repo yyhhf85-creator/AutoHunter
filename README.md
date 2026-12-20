@@ -1,3 +1,12 @@
+> ## 本版架构变更：资产测绘 / 漏洞挖掘 双 Agent 拆分
+>
+> - **站点入口不变**（同一套前端、同一个 FastAPI 服务），但内部拆成两个 Agent：
+>   - **资产测绘 Agent**（`app/recon/`，前端「测绘」页）：独立管理测绘引擎 Key（FOFA / Quake / Hunter / ZoomEye / Shodan / Censys，不再占用 Hunter 设置）；多引擎搜集 → 探活画像 → **两轮静态快测**（Round1 页面/JS/接口/密钥测绘，Round2 固定潜在漏洞点签名探测）→ 评分 → 分流到 `hot / standard / pending_audit / rejected` 资产库。
+>   - **AutoHunter 挖掘 Agent**（原挖洞链路）：不再做资产测绘、不再读写 FOFA Key（也移除了 worker 的 `fofa_lookup` 工具），只从测绘资产库按 **hot（高分优先）→ standard** 取目标交给现有 worker 挖。
+> - 低评分资产只要**不是两轮快测确认的「一定纯静态且无任何攻击面」**，就绝不会被淘汰：非静态低分进 `standard` 排队，画像/归属/AI 说不准的进 `pending_audit` 纯人工审计（不自动复测）。
+> - 本地免依赖运行：未设置 `DB_URL` 时默认使用 `data/autohunter.db`（SQLite）；Docker 部署仍走 PostgreSQL（`docker compose up -d --build`）。
+> - 首次使用：进入「测绘」页 →「测绘设置」填引擎 Key → 新建测绘任务；再到「新建」挖掘任务选择「资产测绘库」即可开挖。
+
 <div align="center">
 
 <img src="assets/banner.png" alt="AutoHunter" width="880">
@@ -15,15 +24,171 @@
 ![Docker](https://img.shields.io/badge/Docker-Compose%20v2-2496ED?style=flat-square&logo=docker&logoColor=white)
 ![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)
 
-**一台机器 = 24×7 不停歇的挖洞平台。AI 初审滤掉垃圾洞，你只当「人工复审员」，醒来几分钟完成裁决。**
+**一台机器 = 24×7 不停歇的挖洞平台。你只当「人工复审员」，醒来几分钟完成裁决。**
 
 <br>
+
+### Contributors
+
+<div align="center">
+
+<table>
+  <tr>
+    <td align="center" width="100">
+      <a href="https://github.com/StanleyNull">
+        <img src="https://avatars.githubusercontent.com/u/121541453?v=4&s=128" width="72" height="72" alt="StanleyNull" /><br />
+        <sub><b>StanleyNull</b></sub>
+      </a><br /><sup>Author</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/bitter999">
+        <img src="https://avatars.githubusercontent.com/u/160144268?v=4&s=128" width="72" height="72" alt="bitter999" /><br />
+        <sub><b>bitter999</b></sub>
+      </a><br /><sup>Engines</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/Star-233">
+        <img src="https://avatars.githubusercontent.com/u/64454088?v=4&s=128" width="72" height="72" alt="Star-233" /><br />
+        <sub><b>Star-233</b></sub>
+      </a><br /><sup>Agent UX</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/2234223561">
+        <img src="https://avatars.githubusercontent.com/u/56070426?v=4&s=128" width="72" height="72" alt="2234223561" /><br />
+        <sub><b>2234223561</b></sub>
+      </a><br /><sup>Agent UX</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/SD9ard3n">
+        <img src="https://avatars.githubusercontent.com/u/121371300?v=4&s=128" width="72" height="72" alt="SD9ard3n" /><br />
+        <sub><b>SD9ard3n</b></sub>
+      </a><br /><sup>LLM Pool</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/YiKongk">
+        <img src="https://avatars.githubusercontent.com/u/112743803?v=4&s=128" width="72" height="72" alt="YiKongk" /><br />
+        <sub><b>YiKongk</b></sub>
+      </a><br /><sup>FOFA API</sup>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="100">
+      <a href="https://github.com/1diot9">
+        <img src="https://avatars.githubusercontent.com/u/181919166?v=4&s=128" width="72" height="72" alt="1diot9" /><br />
+        <sub><b>1diot9</b></sub>
+      </a><br /><sup>Workdir Cleanup</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/qianchongceng0-cyber">
+        <img src="https://avatars.githubusercontent.com/u/310190087?v=4&s=128" width="72" height="72" alt="qianchongceng0-cyber" /><br />
+        <sub><b>qianchongceng0</b></sub>
+      </a><br /><sup>Contributor</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/jacketser">
+        <img src="https://avatars.githubusercontent.com/u/277248294?v=4&s=128" width="72" height="72" alt="jacketser" /><br />
+        <sub><b>jacketser</b></sub>
+      </a><br /><sup>Activity Stream</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/DmcforSpc">
+        <img src="https://avatars.githubusercontent.com/u/102737018?v=4&s=128" width="72" height="72" alt="DmcforSpc" /><br />
+        <sub><b>DmcforSpc</b></sub>
+      </a><br /><sup>Kimi Code</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/moliyu1101">
+        <img src="https://avatars.githubusercontent.com/u/78614185?v=4&s=128" width="72" height="72" alt="moliyu1101" /><br />
+        <sub><b>moliyu1101</b></sub>
+      </a><br /><sup>DNS Probe</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/Saide-sec">
+        <img src="https://avatars.githubusercontent.com/u/90189362?v=4&s=128" width="72" height="72" alt="Saide-sec" /><br />
+        <sub><b>Saide-sec</b></sub>
+      </a><br /><sup>Frontend UX</sup>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="100">
+      <a href="https://github.com/tf748i5gf5t">
+        <img src="https://avatars.githubusercontent.com/u/110716280?v=4&s=128" width="72" height="72" alt="tf748i5gf5t" /><br />
+        <sub><b>tf748i5gf5t</b></sub>
+      </a><br /><sup>Reviewer Fix</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/LLYHXX">
+        <img src="https://avatars.githubusercontent.com/u/191022220?v=4&s=128" width="72" height="72" alt="LLYHXX" /><br />
+        <sub><b>LLYHXX</b></sub>
+      </a><br /><sup>List Pinning</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/vtaskstar">
+        <img src="https://avatars.githubusercontent.com/u/7687111?v=4&s=128" width="72" height="72" alt="vtaskstar" /><br />
+        <sub><b>vtaskstar</b></sub>
+      </a><br /><sup>LLM Headers</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/Windsweet97">
+        <img src="https://avatars.githubusercontent.com/u/173699449?v=4&s=128" width="72" height="72" alt="Windsweet97" /><br />
+        <sub><b>Windsweet97</b></sub>
+      </a><br /><sup>Helper</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/wr0x00">
+        <img src="https://avatars.githubusercontent.com/u/86941613?v=4&s=128" width="72" height="72" alt="wr0x00" /><br />
+        <sub><b>wr0x00</b></sub>
+      </a><br /><sup>Proxy Pool</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/cnzxo">
+        <img src="https://avatars.githubusercontent.com/u/24584461?v=4&s=128" width="72" height="72" alt="cnzxo" /><br />
+        <sub><b>cnzxo</b></sub>
+      </a><br /><sup>WAL Checkpoint</sup>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="100">
+      <a href="https://github.com/kerlingcode">
+        <img src="https://avatars.githubusercontent.com/u/21171415?v=4&s=128" width="72" height="72" alt="kerlingcode" /><br />
+        <sub><b>kerlingcode</b></sub>
+      </a><br /><sup>LLM Tool Calls</sup>
+    </td>
+    <td align="center" width="100">
+      <a href="https://github.com/1ceS1amese">
+        <img src="https://avatars.githubusercontent.com/u/202466719?v=4&s=128" width="72" height="72" alt="1ceS1amese" /><br />
+        <sub><b>1ceS1amese</b></sub>
+      </a><br /><sup>Queue Cooling</sup>
+    </td>
+  </tr>
+</table>
+
+</div>
+
+<br>
+
+<sub>
+完整名单与加入方式 → <a href="CONTRIBUTORS.md">如何成为 Contributor</a>
+（有 commit 合进 <code>main</code> 的也会出现在
+<a href="https://github.com/StanleyNull/AutoHunter/graphs/contributors">GitHub Contributors</a>）
+</sub>
+
+<br><br>
 
 ---
 
 <br>
 
-[快速开始](#快速开始) · [功能亮点](#功能亮点) · [创建任务](#创建任务) · [配置](#必填与推荐配置) · [运维](#运维与长期运行) · [避坑](#注意事项与避坑) · [贡献者](#贡献者)
+[快速开始](#快速开始) · [功能亮点](#功能亮点) · [创建任务](#创建任务) · [配置](#必填与推荐配置) · [运维](#运维与长期运行) · [避坑](#注意事项与避坑) · [Contributors](CONTRIBUTORS.md)
 
 
 Powered By **StanleyNull** · 作者 EduSRC 主页：<https://src.sjtu.edu.cn/profile/46491/>
@@ -56,7 +221,6 @@ Powered By **StanleyNull** · 作者 EduSRC 主页：<https://src.sjtu.edu.cn/pr
 - [注意事项与避坑](#注意事项与避坑)
 - [技术栈](#技术栈)
 - [贡献与反馈](#贡献与反馈)
-- [贡献者](#贡献者)
 - [如何成为 Contributor](CONTRIBUTORS.md)
 - [许可协议](#许可协议)
 
@@ -350,182 +514,6 @@ hunt.example.com {
 - ⭐ 觉得有用 → 点个 Star 支持一下
 - 🔀 欢迎 Fork 二次开发（保留版权与许可声明）
 - 🙋 想出现在首页 Contributors → 按 [CONTRIBUTORS.md](CONTRIBUTORS.md) 自行申请（开 PR 即可）
-
----
-
-## 贡献者
-
-感谢每一位让 AutoHunter 变得更好的伙伴 —— 从测绘引擎、Agent 可视化到运维细节，都是大家一点点打磨出来的：
-
-<div align="center">
-
-<table>
-  <tr>
-    <td align="center" width="100">
-      <a href="https://github.com/StanleyNull">
-        <img src="https://avatars.githubusercontent.com/u/121541453?v=4&s=128" width="72" height="72" alt="StanleyNull" /><br />
-        <sub><b>StanleyNull</b></sub>
-      </a><br /><sup>Author</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/bitter999">
-        <img src="https://avatars.githubusercontent.com/u/160144268?v=4&s=128" width="72" height="72" alt="bitter999" /><br />
-        <sub><b>bitter999</b></sub>
-      </a><br /><sup>Engines</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/Star-233">
-        <img src="https://avatars.githubusercontent.com/u/64454088?v=4&s=128" width="72" height="72" alt="Star-233" /><br />
-        <sub><b>Star-233</b></sub>
-      </a><br /><sup>Agent UX</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/2234223561">
-        <img src="https://avatars.githubusercontent.com/u/56070426?v=4&s=128" width="72" height="72" alt="2234223561" /><br />
-        <sub><b>2234223561</b></sub>
-      </a><br /><sup>Agent UX</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/SD9ard3n">
-        <img src="https://avatars.githubusercontent.com/u/121371300?v=4&s=128" width="72" height="72" alt="SD9ard3n" /><br />
-        <sub><b>SD9ard3n</b></sub>
-      </a><br /><sup>LLM Pool</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/YiKongk">
-        <img src="https://avatars.githubusercontent.com/u/112743803?v=4&s=128" width="72" height="72" alt="YiKongk" /><br />
-        <sub><b>YiKongk</b></sub>
-      </a><br /><sup>FOFA API</sup>
-    </td>
-  </tr>
-</table>
-
-<table>
-  <tr>
-    <td align="center" width="100">
-      <a href="https://github.com/1diot9">
-        <img src="https://avatars.githubusercontent.com/u/181919166?v=4&s=128" width="72" height="72" alt="1diot9" /><br />
-        <sub><b>1diot9</b></sub>
-      </a><br /><sup>Workdir Cleanup</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/qianchongceng0-cyber">
-        <img src="https://avatars.githubusercontent.com/u/310190087?v=4&s=128" width="72" height="72" alt="qianchongceng0-cyber" /><br />
-        <sub><b>qianchongceng0</b></sub>
-      </a><br /><sup>Contributor</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/jacketser">
-        <img src="https://avatars.githubusercontent.com/u/277248294?v=4&s=128" width="72" height="72" alt="jacketser" /><br />
-        <sub><b>jacketser</b></sub>
-      </a><br /><sup>活动流 · 列表瘦身</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/DmcforSpc">
-        <img src="https://avatars.githubusercontent.com/u/102737018?v=4&s=128" width="72" height="72" alt="DmcforSpc" /><br />
-        <sub><b>DmcforSpc</b></sub>
-      </a><br /><sup>Kimi Code</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/moliyu1101">
-        <img src="https://avatars.githubusercontent.com/u/78614185?v=4&s=128" width="72" height="72" alt="moliyu1101" /><br />
-        <sub><b>moliyu1101</b></sub>
-      </a><br /><sup>DNS Probe</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/Saide-sec">
-        <img src="https://avatars.githubusercontent.com/u/90189362?v=4&s=128" width="72" height="72" alt="Saide-sec" /><br />
-        <sub><b>Saide-sec</b></sub>
-      </a><br /><sup>Frontend UX</sup>
-    </td>
-  </tr>
-</table>
-
-<table>
-  <tr>
-    <td align="center" width="100">
-      <a href="https://github.com/tf748i5gf5t">
-        <img src="https://avatars.githubusercontent.com/u/110716280?v=4&s=128" width="72" height="72" alt="tf748i5gf5t" /><br />
-        <sub><b>tf748i5gf5t</b></sub>
-      </a><br /><sup>Reviewer Fix</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/LLYHXX">
-        <img src="https://avatars.githubusercontent.com/u/191022220?v=4&s=128" width="72" height="72" alt="LLYHXX" /><br />
-        <sub><b>LLYHXX</b></sub>
-      </a><br /><sup>List Pinning</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/vtaskstar">
-        <img src="https://avatars.githubusercontent.com/u/7687111?v=4&s=128" width="72" height="72" alt="vtaskstar" /><br />
-        <sub><b>vtaskstar</b></sub>
-      </a><br /><sup>LLM Headers</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/Windsweet97">
-        <img src="https://avatars.githubusercontent.com/u/173699449?v=4&s=128" width="72" height="72" alt="Windsweet97" /><br />
-        <sub><b>Windsweet97</b></sub>
-      </a><br /><sup>Helper</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/wr0x00">
-        <img src="https://avatars.githubusercontent.com/u/86941613?v=4&s=128" width="72" height="72" alt="wr0x00" /><br />
-        <sub><b>wr0x00</b></sub>
-      </a><br /><sup>Proxy Pool</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/cnzxo">
-        <img src="https://avatars.githubusercontent.com/u/24584461?v=4&s=128" width="72" height="72" alt="cnzxo" /><br />
-        <sub><b>cnzxo</b></sub>
-      </a><br /><sup>WAL Checkpoint</sup>
-    </td>
-  </tr>
-</table>
-
-<table>
-  <tr>
-    <td align="center" width="100">
-      <a href="https://github.com/kerlingcode">
-        <img src="https://avatars.githubusercontent.com/u/21171415?v=4&s=128" width="72" height="72" alt="kerlingcode" /><br />
-        <sub><b>kerlingcode</b></sub>
-      </a><br /><sup>LLM Tool Calls</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/1ceS1amese">
-        <img src="https://avatars.githubusercontent.com/u/202466719?v=4&s=128" width="72" height="72" alt="1ceS1amese" /><br />
-        <sub><b>1ceS1amese</b></sub>
-      </a><br /><sup>Queue Cooling</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/Ra1nb0wow">
-        <img src="https://avatars.githubusercontent.com/u/182109760?v=4&s=128" width="72" height="72" alt="Ra1nb0w" /><br />
-        <sub><b>Ra1nb0w</b></sub>
-      </a><br /><sup>/tmp 清理</sup>
-    </td>
-    <td align="center" width="100">
-      <a href="https://github.com/Q3qc1n">
-        <img src="https://avatars.githubusercontent.com/u/176807716?v=4&s=128" width="72" height="72" alt="Chu1xu4" /><br />
-        <sub><b>Chu1xu4</b></sub>
-      </a><br /><sup>人工深挖</sup>
-    </td>
-  </tr>
-</table>
-
-</div>
-
-<sub>
-完整名单与加入方式 → <a href="CONTRIBUTORS.md">如何成为 Contributor</a>
-（有 commit 合进 <code>main</code> 的也会出现在
-<a href="https://github.com/StanleyNull/AutoHunter/graphs/contributors">GitHub Contributors</a>）
-</sub>
-
-### Star History
-
-<div align="center">
-  <a href="https://star-history.com/#StanleyNull/AutoHunter&Date">
-    <img src="https://api.star-history.com/svg?repos=StanleyNull/AutoHunter&type=Date" alt="Star History" width="640">
-  </a>
-</div>
 
 ---
 

@@ -193,7 +193,24 @@ def _env_llm() -> dict[str, Any]:
         "temperature": float(os.environ.get("LLM_TEMPERATURE", "0.3")),
         "protocol": normalize_llm_protocol(os.environ.get("LLM_PROTOCOL", "auto")),
         "providers": providers,
+        # 读图能力（可选）：enabled=False 时 agent 无 view_image 工具，全链路零变化
+        "vision_enabled": _env_vision_enabled(),
+        "vision_model": os.environ.get("VISION_MODEL", "").strip(),
+        "vision_max_tokens": _env_vision_max_tokens(),
     }
+
+
+def _env_vision_enabled() -> bool:
+    raw = os.environ.get("VISION_ENABLED", "").strip().lower()
+    return raw in ("1", "true", "yes")
+
+
+def _env_vision_max_tokens() -> int:
+    raw = os.environ.get("VISION_MAX_TOKENS", "4096")
+    try:
+        return max(256, int(raw))
+    except (TypeError, ValueError):
+        return 4096
 
 
 def _env_fofa() -> dict[str, Any]:
@@ -268,8 +285,9 @@ def effective_settings() -> dict[str, Any]:
     llm["protocol"] = normalize_llm_protocol(llm.get("protocol"))
     return {
         "llm": llm,
-        "fofa": _merge_section(_cache.get("fofa"), _env_fofa()),
-        "engines": _merge_section(_cache.get("engines"), _env_engines()),
+        # 资产测绘已拆到独立 Agent（app/recon）：Hunter 侧不再读取/持有任何测绘引擎 Key
+        "fofa": {},
+        "engines": {},
         "defaults": _merge_section(_cache.get("defaults"), _env_defaults()),
         "ui": normalize_ui(_cache.get("ui")),
     }
@@ -460,8 +478,6 @@ def public_settings_view() -> dict[str, Any]:
     """API 返回：密钥脱敏。"""
     eff = effective_settings()
     llm = eff["llm"]
-    fofa = eff["fofa"]
-    engines = eff.get("engines", {})
     defaults = eff["defaults"]
     llm_providers = _clean_llm_providers(llm.get("providers") or [])
     llm_mode = normalize_llm_mode(llm.get("mode"))
@@ -472,26 +488,6 @@ def public_settings_view() -> dict[str, Any]:
         llm.get("base_url", ""), llm.get("model", ""), single_key, llm.get("protocol", "auto")
     )
     llm_health = llm_health_snapshot()
-
-    # 构建引擎列表视图
-    # FOFA 引擎需额外合并 fofa section 的 key/base_url（旧版兼容）
-    engines_view = {}
-    for eng in list_engines():
-        name = eng["name"]
-        ecfg = engines.get(name, {})
-        key = ecfg.get("key", "")
-        base_url = ecfg.get("base_url", "")
-        if name == "fofa":
-            if not key:
-                key = fofa.get("key", "")
-            if not base_url:
-                base_url = fofa.get("base_url", "")
-        engines_view[name] = {
-            "display_name": eng["display_name"],
-            "key": mask_secret(key),
-            "key_set": bool(key),
-            "base_url": base_url or "",
-        }
 
     return {
         "llm": {
@@ -507,24 +503,19 @@ def public_settings_view() -> dict[str, Any]:
             "health": llm_health.get(single_health_ref, {}),
             "provider_count": len(llm_providers),
             "providers": [_public_llm_provider(item) for item in llm_providers],
+            # 读图能力（可选）：开关 + 独立视觉模型 + 单次 token 上限
+            "vision_enabled": bool(llm.get("vision_enabled")),
+            "vision_model": str(llm.get("vision_model") or ""),
+            "vision_max_tokens": _env_vision_max_tokens()
+            if llm.get("vision_max_tokens") in (None, "")
+            else max(256, int(llm.get("vision_max_tokens"))),
         },
-        "fofa": {
-            "base_url": fofa.get("base_url") or "https://fofa.info",
-            "max_pages": int(fofa.get("max_pages") or 20),
-            "page_size": int(fofa.get("page_size") or 100),
-            "default_intent_mode": fofa.get("default_intent_mode") or "",
-            "key": mask_secret(fofa.get("key") or ""),
-            "key_set": bool(fofa.get("key")),
-        },
-        "engines": engines_view,
         "defaults": {
             "concurrency": int(defaults.get("concurrency") or 3),
             "deepen_cap": clamp_deepen_cap(defaults.get("deepen_cap")),
             "skip_score_threshold": float(defaults.get("skip_score_threshold", -10)),
             "worker_prompt_version": normalize_worker_prompt_version(defaults.get("worker_prompt_version")),
-            "engine": defaults.get("engine", get_default_engine()),
         },
-        "available_engines": list_engines(),
         "ui": public_ui(eff.get("ui")),
         "updated_at": _cache.get("updated_at"),
     }
@@ -596,43 +587,6 @@ async def update_settings(session: AsyncSession, payload: dict[str, Any]) -> dic
             if v is not None:
                 llm[k] = v
         row.llm = llm
-
-    if "fofa" in payload and payload["fofa"]:
-        fofa = dict(row.fofa or {})
-        for k, v in payload["fofa"].items():
-            if k == "key":
-                if not str(v or "").strip() or is_masked_secret(v):
-                    continue
-            if v is not None:
-                fofa[k] = v
-        row.fofa = fofa
-        # 同步 FOFA key/base_url 到 engines.fofa（多引擎统一路径）
-        if fofa.get("key") or fofa.get("base_url"):
-            engines = dict(row.engines or {})
-            eng_fofa = dict(engines.get("fofa", {}))
-            if fofa.get("key"):
-                eng_fofa["key"] = fofa["key"]
-            if fofa.get("base_url"):
-                eng_fofa["base_url"] = fofa["base_url"]
-            engines["fofa"] = eng_fofa
-            row.engines = engines
-
-    # 多引擎配置
-    if "engines" in payload and payload["engines"]:
-        engines = dict(row.engines or {})
-        for eng_name, eng_cfg in payload["engines"].items():
-            if not isinstance(eng_cfg, dict):
-                continue
-            current = dict(engines.get(eng_name, {}))
-            for k, v in eng_cfg.items():
-                if k == "key":
-                    if not str(v or "").strip() or is_masked_secret(v):
-                        continue
-                if v is not None:
-                    current[k] = v
-            if current:
-                engines[eng_name] = current
-        row.engines = engines
 
     if "defaults" in payload and payload["defaults"]:
         defaults = dict(row.defaults or {})

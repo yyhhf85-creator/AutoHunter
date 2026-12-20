@@ -23,6 +23,8 @@ export const DEFAULTS = {
   wallpaperUrl: "",
   wallpaperFit: "cover",
   wallpaperDim: 0.28,
+  cardAlpha: 1,
+  glassMode: "off",
 };
 
 let appliedSrc = "";
@@ -33,6 +35,19 @@ function clampHue(h) {
   return Math.max(0, min360(Math.round(n)));
 }
 function min360(n) { return Math.max(0, Math.min(360, n)); }
+
+/** 玻璃模式：off 关闭 / liquid 液态玻璃 / solid 玻璃砖（减少透明度） */
+export function normalizeGlassMode(mode, legacyBool) {
+  if (mode === "liquid" || mode === "solid" || mode === "off") return mode;
+  if (legacyBool === true) return "liquid";
+  return "off";
+}
+
+function clampCardAlpha(a) {
+  const n = Number(a);
+  if (!Number.isFinite(n)) return DEFAULTS.cardAlpha;
+  return Math.max(0.3, Math.min(1, n));
+}
 
 function clampDim(d) {
   const n = Number(d);
@@ -49,6 +64,8 @@ export function prefsFromApi(ui = {}) {
     wallpaperUrl: typeof ui.wallpaperUrl === "string" ? ui.wallpaperUrl.trim() : "",
     wallpaperFit: ui.wallpaperFit === "contain" ? "contain" : "cover",
     wallpaperDim: clampDim(ui.wallpaperDim),
+    cardAlpha: clampCardAlpha(ui.cardAlpha),
+    glassMode: normalizeGlassMode(ui.glassMode, ui.glass),
     wallpaperSrc: typeof ui.wallpaperSrc === "string" ? ui.wallpaperSrc : "",
   };
 }
@@ -61,6 +78,9 @@ export function prefsToApi(prefs) {
     wallpaperUrl: prefs.wallpaperUrl || "",
     wallpaperFit: prefs.wallpaperFit,
     wallpaperDim: clampDim(prefs.wallpaperDim),
+    cardAlpha: clampCardAlpha(prefs.cardAlpha),
+    glassMode: normalizeGlassMode(prefs.glassMode, prefs.glass),
+    glass: normalizeGlassMode(prefs.glassMode, prefs.glass) !== "off",
     saved: true,
   };
 }
@@ -109,8 +129,10 @@ export function applyChrome(prefs) {
   root.style.setProperty("--accent-h", String(prefs.accentHue));
   root.style.setProperty("--wallpaper-dim", String(prefs.wallpaperDim));
   root.style.setProperty("--wallpaper-fit", prefs.wallpaperFit);
+  root.style.setProperty("--card-alpha", String(clampCardAlpha(prefs.cardAlpha)));
   const hasPaper = prefs.wallpaperKind === "url" || prefs.wallpaperKind === "file";
   root.setAttribute("data-wallpaper", hasPaper ? "on" : "off");
+  root.setAttribute("data-glass", normalizeGlassMode(prefs.glassMode, prefs.glass));
 }
 
 function setWallpaperEl(src) {

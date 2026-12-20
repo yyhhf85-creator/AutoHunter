@@ -9,7 +9,10 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
 import threading
 from typing import Any, Callable, Optional
 
@@ -19,15 +22,19 @@ from app.agents.backdoor_proof import WEAK_BACKDOOR_REASON, looks_like_weak_back
 from app.agents.edu_scope import BOMBING_BLOCK_REASON, looks_like_edu_bombing
 from app.agents.prompts import normalize_src_type, reviewer_system_prompt
 from app.agents.write_proof import (
+    AUTHZ_READ_PROTOCOL,
     HARMLESS_PROTOCOL,
     STRONG_KINDS,
     classify_write_proof,
     has_strong_write_proof,
+    is_read_harm,
+    is_write_finding,
     should_skip_live_replay,
 )
+from app.agents.write_proof import _UNSAFE_REPLAY_RE
 from app.llm.client import LLMClient, LLMError, _is_forced_tool_choice_unsupported
 from app.schemas import Confidence, Finding, Review, ReviewVerdict, Severity
-from app.tools.executor import ToolExecutor
+from app.tools.executor import ToolExecutor, evidence_cache_dir
 from app.tools.schemas import REVIEWER_TOOL_SCHEMAS
 
 # 触发复现验证的等级
@@ -247,7 +254,11 @@ def _maybe_accept_write_proof(finding: Finding, review: Review) -> bool:
     review.confidence = Confidence.likely
     if review.severity_final is None:
         review.severity_final = finding.severity_claimed or Severity.medium
-    review.score = min(max(review.score, 5.0), 7.4)
+    # 原实现 min(max(score, 5.0), 7.4) 把改判洞一刀封顶 7.4：3 万条身份证也进不了严重档。
+    # 改判只该「托底」，不该「封顶」——上限交回 LLM 给的 score 与定级。
+    _sev = str(getattr(review.severity_final, "value", review.severity_final) or "")
+    _floor = 8.5 if "严重" in _sev else (7.0 if "高危" in _sev else 5.0)
+    review.score = max(review.score, _floor)
     review.ignore_reasons = []
     review.reviewer_notes = (
         (review.reviewer_notes or "").strip()
@@ -386,7 +397,10 @@ class Reviewer:
                     review.confidence = Confidence.uncertain
                     review.severity_final = None
                     review.score = min(review.score, 3.9)
-                    review.deepen_directive = review.deepen_directive or HARMLESS_PROTOCOL
+                    # 读类洞缺的从来不是写证据：读类下发鉴权对照协议，
+                    # 只有真写/删洞才下发哨兵增删改协议。
+                    _proto = AUTHZ_READ_PROTOCOL if is_read_harm(finding) else HARMLESS_PROTOCOL
+                    review.deepen_directive = review.deepen_directive or _proto
                     review.reviewer_notes += (
                         f"\n[自动降级] 高危/严重写删结论不能现场复放（{skip_why}），"
                         "且无害证据不足，改为 deepen，禁止未证实结论进入人工复审。"
@@ -395,20 +409,34 @@ class Reviewer:
             else:
                 self._reproduce(finding, review)
                 if not review.reproduced:
-                    review.verdict = ReviewVerdict.deepen
-                    review.confidence = Confidence.uncertain
-                    review.severity_final = None
-                    review.score = min(review.score, 3.9)
-                    if not review.deepen_directive:
-                        review.deepen_directive = (
-                            "当前高危/严重结论复现未通过，不能进入人工待审核。"
-                            "请补充真实成功证据：例如证明密码重置后可用新密码登录，"
-                            "或证明接口返回明确成功且状态已真实变化。"
+                    _kind, _env = self._repro_env_failure()
+                    if _env:
+                        # 环境原因（不可达/超时/被拦/轮次不够）：不动定级、不降分，
+                        # 只把"复现未完成"记进备注，交人工复核判断。
+                        review.confidence = Confidence.likely
+                        review.reviewer_notes += (
+                            "\n[复现验证] 未完成（%s）：属环境/资源原因，不是证据矛盾 → "
+                            "保留 accepted，由人工复核判断（不自动降级）。" % _kind
                         )
-                    review.reviewer_notes += (
-                        "\n[自动降级] 高危/严重漏洞必须有可复现实锤；本次系统复现未通过，"
-                        "已改为 deepen，禁止以未证实结论进入人工复审队列。"
-                    )
+                        self._emit("reproduce_incomplete", title=finding.title, reason_kind=_kind)
+                    else:
+                        review.verdict = ReviewVerdict.deepen
+                        review.confidence = Confidence.uncertain
+                        review.severity_final = None
+                        review.score = min(review.score, 3.9)
+                        if not review.deepen_directive:
+                            review.deepen_directive = (
+                                ("本次现场复现未通过。读类洞的正确补法是鉴权对照，不是写证据："
+                                 + AUTHZ_READ_PROTOCOL)
+                                if is_read_harm(finding) else
+                                "当前高危/严重结论复现未通过，不能进入人工待审核。"
+                                "请补充真实成功证据：例如证明密码重置后可用新密码登录，"
+                                "或证明接口返回明确成功且状态已真实变化。"
+                            )
+                        review.reviewer_notes += (
+                            "\n[自动降级] 高危/严重漏洞必须有可复现实锤；本次系统复现未通过，"
+                            "已改为 deepen，禁止以未证实结论进入人工复审队列。"
+                        )
 
         # 信度约束：未经系统复现的，不允许标 confirmed（最高 likely）
         if not review.reproduced and review.confidence == Confidence.confirmed:
@@ -493,44 +521,344 @@ class Reviewer:
         return None
 
     def _reproduce(self, finding: Finding, review: Review) -> None:
-        """复现验证：重新执行 PoC（高价值漏洞才做）。"""
+        """复现验证：独立迷你 worker 会话——给复现 agent worker 同款工具 + 完整上下文，
+        让它自己跑工具验证，不靠规则提取 PoC（多步文档/链式命令/格式混用都能自己处理）。
+
+        上下文承接（用户定调：跟 worker 上下文差不多就复用）：
+        - finding 全文（原始请求/响应、PoC、证据样本）
+        - worker 执行记录：http_request / run_shell 真跑过的原始请求与命令输出
+        自己的工具：http_request / run_shell
+        自己的提示词：独立怀疑者——不信声明信自己的执行；worker 缓存是旁证不是替代。
+        """
         self._emit("reproduce_start", title=finding.title)
+        self._repro_kind = ""
+        self._repro_verdict = ""
         executor = ToolExecutor(f"review_{finding.target_url}", cancel_event=self.cancel_event,
                                 enterprise=(self.src_type == "enterprise"))
-        # 用 PoC 重新发包（PoC 通常是 curl 命令）
-        poc = finding.poc.strip()
-        if not poc:
-            review.reviewer_notes += "\n[复现] 无 PoC 可执行。"
-            self._emit("reproduce_done", title=finding.title, reproduced=False)
-            return
-        skip_replay, skip_why = should_skip_live_replay(finding, poc)
+        skip_replay, skip_why = should_skip_live_replay(finding, finding.poc)
         if skip_replay:
-            review.reviewer_notes += (
-                f"\n[复现验证] SKIPPED({skip_why})：不自动执行写/删或破坏性 SQL。"
-                "该 PoC 不能作为现场复放实锤，请看无害证据链。"
-            )
-            self._emit("reproduce_done", title=finding.title, reproduced=False, skipped=skip_why)
+            if has_strong_write_proof(finding):
+                review.reproduced = True
+                review.reviewer_notes += (
+                    f"\n[复现验证] SKIPPED({skip_why})：无害写/删证据链已齐，不现场复放写接口，视同已复现。"
+                )
+                self._emit("reproduce_done", title=finding.title, reproduced=True, skipped=skip_why)
+            else:
+                review.reproduced = False
+                review.reviewer_notes += (
+                    f"\n[复现验证] SKIPPED({skip_why})：不自动执行写/删或破坏性操作，"
+                    "该 PoC 不能作为现场复放实锤，请看无害证据链。"
+                )
+                self._emit("reproduce_done", title=finding.title, reproduced=False, skipped=skip_why)
             return
-        result = executor.run_shell(poc, timeout=60)
-        out = (result.get("output") or "")[:1000]
-        # 让 LLM 判断复现输出是否支撑漏洞
-        try:
-            msg = self.llm.chat([
-                {"role": "system", "content": "你在做漏洞复现验证。根据 PoC 的实际执行输出，判断该漏洞是否被成功复现。只回 YES 或 NO 加一句理由。"},
-                {"role": "user", "content": (
-                    f"漏洞: {finding.title}\n预期: {finding.description[:500]}\n\n"
-                    f"PoC 实际执行输出:\n{out}\n\n该漏洞是否成功复现？"
-                )},
-            ], temperature=0.0)
-            verdict_text = (msg.content or "").strip()
-        except Exception as e:
-            verdict_text = f"复现判断异常: {e}"
 
-        reproduced = verdict_text.upper().startswith("YES")
+        # ===== 上下文承接：worker 执行记录（命令 + stdout 正文 + 截图）=====
+        worker_runs: list[dict] = []
+        try:
+            cache_dir = evidence_cache_dir()
+            keys = list(getattr(finding, "evidence_cache_keys", None) or [])
+            for key in dict.fromkeys(keys):
+                meta_file = cache_dir / ("%s.json" % key)
+                png_file = cache_dir / ("%s.png" % key)
+                txt_file = cache_dir / ("%s.txt" % key)
+                # 截图不是必需：http_request / run_shell 的旁证只有 json + txt（无 PNG）。
+                # 原来强制要求 png 存在，会把这类旁证全部跳过 → worker_runs 永远是空。
+                if not meta_file.is_file():
+                    continue
+                try:
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                stdout_text = txt_file.read_text(encoding="utf-8") if txt_file.is_file() else ""
+                worker_runs.append({
+                    "key": key,
+                    "kind": str(meta.get("kind") or ""),
+                    "cmd": str(meta.get("cmd") or "")[:300],
+                    "status": meta.get("status"),
+                    "exitCode": meta.get("exitCode"),
+                    "stdout": stdout_text[:800],
+                    "shot": str(png_file) if png_file.is_file() else "",
+                })
+        except Exception as exc:  # noqa: BLE001
+            self._emit("reproduce_worker_evidence_error", error=str(exc)[:200])
+            worker_runs = []
+
+        # ===== 迷你 worker 会话：tool loop（同 worker 工具，独立怀疑者提示词）=====
+        from app.tools.schemas import TOOL_SCHEMAS
+        worker_evidence_block = ""
+        if worker_runs:
+            worker_evidence_block = (
+                "# worker 挖洞时的执行记录（系统留存，可信旁证；你的任务是独立验证）\n" +
+                "\n".join(
+                    "- $ %s\n  exit=%s stdout: %s" % (r["cmd"][:160], r["exitCode"],
+                                                     (r["stdout"] or "")[:260])
+                    for r in worker_runs[:5]
+                ))
+        sys_prompt = (
+            "你是独立漏洞复现验证员（怀疑者视角）：worker 声称挖到如下漏洞并附执行记录，"
+            "你的任务是用工具**自己跑一遍关键命令**验证——不信声明，信你自己的执行。\n"
+            "规则：\n"
+            "- 用 http_request 或 run_shell 实际执行漏洞请求（可用 worker 的命令作参考）；"
+            "链式命令（Token: $(curl…)）自己拆步骤跑；\n"
+            "- worker 记录与你的执行结果一致 → 复现成立；不一致或拿不到证据 → 不成立；\n"
+            "- 默认给 20 轮工具调用预算，够判定就立刻停（早出结论早结束）；\n"
+            "- 确实还差关键一步、现有轮次不够时，调用 request_more_rounds 说明缺哪一步"
+            "（批准后每次 +6 轮；这是给你补最后一步用的，不是拖延用的）；\n"
+            "- 写/删类请求不要执行（只看 worker 留存的证据）；\n"
+            "- 判定完成后调用 submit_reproduce 工具输出结论（reproduced=YES/NO + 依据）。"
+        )
+        finding_payload = json.dumps(_review_finding_payload(finding), ensure_ascii=False)[:6000]
+        user_first = (
+            f"# 待复现漏洞\n```json\n{finding_payload}\n```\n\n{worker_evidence_block}\n\n"
+            "请开始独立验证。"
+        )
+        tools = [t for t in TOOL_SCHEMAS if (t.get("function") or {}).get("name") in (
+            "http_request", "run_shell")]
+        tools.append({
+            "type": "function",
+            "function": {
+                "name": "request_more_rounds",
+                "description": (
+                    "申请追加复现轮次（每次 +6 轮，有次数上限）。"
+                    "只在你已经跑了一部分、还差关键一步就能定性时用；"
+                    "申请时必须写清还差哪一步。不要用它拖延，也不要空转。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {"type": "string",
+                                   "description": "还差哪一步（具体到一个请求/一条命令）"},
+                    },
+                    "required": ["reason"],
+                },
+            },
+        })
+        tools.append({
+            "type": "function",
+            "function": {
+                "name": "submit_reproduce",
+                "description": "输出复现验证结论（判定完成后必须调用）",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reproduced": {"type": "string", "enum": ["YES", "NO"],
+                                       "description": "漏洞是否被你独立执行复现"},
+                        "reason": {"type": "string", "description": "判定依据（引用你执行的实际输出）"},
+                        "reason_kind": {
+                            "type": "string",
+                            "enum": ["contradicted", "unreachable", "timeout", "blocked",
+                                     "partial", "rounds"],
+                            "description": (
+                                "仅当 reproduced=NO 时必须选："
+                                "contradicted=你跑出了与结论相反的结果（漏洞不成立/已修复）；"
+                                "unreachable=目标连不上、DNS 失败、网络不可达；"
+                                "timeout=请求超时；blocked=被 WAF/风控/安全闸拦截没能跑成；"
+                                "partial=只跑通一部分步骤、拿不到决定性证据；"
+                                "rounds=轮次/预算不够没跑完。"
+                                "后五种属环境原因，不算证据矛盾。"
+                            ),
+                        },
+                    },
+                    "required": ["reproduced", "reason"],
+                },
+            },
+        })
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_first},
+        ]
+        verdict_text = ""
+        reproduced = False
+        # ===== 复现预算：主 20 轮，用完后"申请再给 6 轮"（可续 N 次）=====
+        # 原来硬编码 6 轮：worker 花几十轮挖出来的链（换 token→拉列表→逐字符盲注），
+        # 复现只给 6 轮重跑，必然撞「超出轮次上限」被降级（6506f363 实证）。
+        # 现在提前出结论就立刻结束；真跑不完可以让模型主动申请续期，而不是一刀切。
+        try:
+            _budget = max(1, int(os.environ.get("REVIEW_REPRO_MAX_ROUNDS", "20") or 20))
+        except ValueError:
+            _budget = 20
+        try:
+            _extend_step = max(1, int(os.environ.get("REVIEW_REPRO_EXTEND_ROUNDS", "6") or 6))
+        except ValueError:
+            _extend_step = 6
+        try:
+            _max_extends = max(0, int(os.environ.get("REVIEW_REPRO_MAX_EXTENDS", "3") or 3))
+        except ValueError:
+            _max_extends = 3
+        _budget_total = _budget
+        _extends_used = 0
+        _round_no = 0
+        self._repro_budget_info = {"rounds": _budget, "extends": 0, "total": _budget_total}
+        while _round_no < _budget_total:
+            _round_no += 1
+            try:
+                msg = self.llm.chat(messages, tools=tools, tool_choice="auto",
+                          max_tokens=int(os.environ.get("LLM_MAX_TOKENS", "65536")))
+            except Exception as e:
+                verdict_text = "复现会话 LLM 异常: %s" % str(e)[:200]
+                break
+            calls = getattr(msg, "tool_calls", None)
+            if not calls:
+                content = (getattr(msg, "content", "") or "").strip()
+                if content.upper().startswith(("YES", "NO")):
+                    verdict_text = content[:300]
+                    reproduced = content.upper().startswith("YES")
+                    break
+                messages.append({"role": "assistant", "content": content[:500]})
+                messages.append({"role": "user", "content": (
+                    "请继续验证或调用 submit_reproduce 给出结论；"
+                    "若还差关键一步需要更多轮次，调用 request_more_rounds 说明原因。")})
+                continue
+            done = False
+            for call in calls[:3]:
+                fn = call.function
+                name = fn.name
+                try:
+                    args = json.loads(fn.arguments or "{}")
+                except Exception:
+                    args = {}
+                if name == "submit_reproduce":
+                    verdict_text = "%s — %s" % (args.get("reproduced", ""), str(args.get("reason", ""))[:250])
+                    reproduced = str(args.get("reproduced", "")).upper().startswith("YES")
+                    self._repro_kind = str(args.get("reason_kind") or "")
+                    done = True
+                    break
+                if name == "request_more_rounds":
+                    # 续期申请：批就给 +N 轮，拒就让它用现有信息收尾（不空转烧 token）
+                    why = str(args.get("reason") or "")[:200]
+                    if _extends_used < _max_extends:
+                        _extends_used += 1
+                        _budget_total += _extend_step
+                        result = {
+                            "granted": True,
+                            "extraRounds": _extend_step,
+                            "totalRounds": _budget_total,
+                            "used": _round_no,
+                            "note": "已追加 %d 轮（共 %d 轮，第 %d 次续期）。请立刻把缺的那步跑完并给结论。"
+                                    % (_extend_step, _budget_total, _extends_used),
+                        }
+                        self._emit("reproduce_extended", title=finding.title,
+                                   extra=_extend_step, total=_budget_total, reason=why)
+                    else:
+                        result = {
+                            "granted": False,
+                            "totalRounds": _budget_total,
+                            "note": "续期次数已用完（上限 %d 次），请用现有证据调用 submit_reproduce 给出结论。"
+                                    % _max_extends,
+                        }
+                    messages.append({"role": "assistant", "content": "", "tool_calls": [
+                        {"id": call.id, "type": "function",
+                         "function": {"name": name, "arguments": fn.arguments}}]})
+                    messages.append({"role": "tool", "tool_call_id": call.id,
+                                     "content": json.dumps(result, ensure_ascii=False)})
+                    continue
+                result = self._run_repro_tool(executor, name, args, finding)
+                messages.append({"role": "assistant", "content": "", "tool_calls": [
+                    {"id": call.id, "type": "function",
+                     "function": {"name": name, "arguments": fn.arguments}}]})
+                messages.append({"role": "tool", "tool_call_id": call.id,
+                                 "content": json.dumps(result, ensure_ascii=False)[:3000]})
+            if done:
+                break
+        else:
+            verdict_text = verdict_text or (
+                "复现会话超出轮次上限（共 %d 轮，续期 %d 次），未得出结论" % (_budget_total, _extends_used))
+            self._repro_kind = self._repro_kind or "rounds"
+        self._repro_budget_info = {"rounds": _round_no, "extends": _extends_used, "total": _budget_total}
+
+        self._repro_verdict = verdict_text
         review.reproduced = reproduced
         if reproduced:
             review.confidence = Confidence.confirmed
         elif review.confidence == Confidence.confirmed:
             review.confidence = Confidence.likely
         review.reviewer_notes += f"\n[复现验证] {verdict_text}"
-        self._emit("reproduce_done", title=finding.title, reproduced=reproduced)
+        if worker_runs:
+            review.reviewer_notes += "（已对照 worker 真跑缓存 %d 条）" % len(worker_runs)
+        self._emit("reproduce_done", title=finding.title, reproduced=reproduced,
+                   worker_evidence=len(worker_runs))
+
+    # ===== 复现失败分档：环境原因 ≠ 证据矛盾 =====
+    # 实测教训（同一个任务里连踩两次）：
+    #   · 6506f363 浙大 SQL 注入→5691 条 bcrypt 哈希：审核员自己写"注入实锤成立、哈希=高危"，
+    #     只因【复现会话超出轮次上限】被降成 3.9；
+    #   · 66a995c0 商洛学院摄像头 admin:admin：审核员自己写"实锤充分…定高危"，
+    #     只因【复现侧 TCP 不可达】被降成 3.9。
+    # 环境不可达/超时/被拦/轮次不够，全都不构成"证据不成立"，不该因此把洞降级。
+    _REPRO_ENV_KINDS = frozenset({"unreachable", "timeout", "blocked", "partial", "rounds"})
+    _REPRO_ENV_FAIL_RE = re.compile(
+        r"不可达|连不上|连接被拒|connection refused|timed out|timeout|超时|"
+        r"超出轮次|轮次上限|unreachable|no route to host|解析失败|"
+        r"被拦|拦截|waf|风控|限流|rate limit|too many",
+        re.I,
+    )
+
+    def _repro_env_failure(self) -> tuple[str, bool]:
+        """判定本次复现失败是「环境原因」还是「证据矛盾」。返回 (分类, 是否环境原因)。
+
+        - contradicted：跑出相反结果 / 漏洞已修复 / 证据对不上 → 该降级（保持原行为）
+        - unreachable/timeout/blocked/partial/rounds → 不降级，保留 accepted 交人工
+        - 模型没给 reason_kind 时按结论文本兜底判断；兜底也不像环境问题 → 按原行为降级
+        """
+        kind = str(getattr(self, "_repro_kind", "") or "").strip().lower()
+        text = str(getattr(self, "_repro_verdict", "") or "")
+        if kind in self._REPRO_ENV_KINDS:
+            return kind, True
+        if kind == "contradicted":
+            return "contradicted", False
+        if self._REPRO_ENV_FAIL_RE.search(text):
+            return "env-inferred", True
+        return "contradicted", False
+
+    # 写/删类 HTTP 方法/路径特征（复现会话逐请求拦截用）
+    _REPRO_WRITE_METHODS = {"DELETE", "PUT", "PATCH"}
+    _REPRO_WRITE_PATH_RE = re.compile(
+        r"\b(delete|remove|drop|truncate|update|modify|reset|ban|disable)\b|"
+        r"\b(删除|封禁|重置|清空)\b", re.I)
+
+    def _repro_block_reason(self, method: str, url: str, body: str) -> str:
+        """复现会话逐请求写删闸：写类请求禁止现场执行（读类放行）。"""
+        if (method or "GET").upper() in self._REPRO_WRITE_METHODS:
+            return "写类请求（%s）复现会话禁止现场执行，看 worker 留存证据" % method.upper()
+        blob = f"{url}\n{body}"
+        if any(p.search(blob) for p in _UNSAFE_REPLAY_RE):
+            return "破坏性命令（drop/truncate/rm -rf 级）禁止现场执行"
+        return ""
+
+    def _run_repro_tool(self, executor: ToolExecutor, name: str, args: dict,
+                        finding: Finding) -> dict:
+        """复现会话里的工具执行（复用 worker 同款实现）。
+
+        安全闸改为【逐请求】：写类 HTTP 方法/URL 特征单独拦（读类放行）——
+        认证绕过类读危害洞不再被 PoC 里的删改旁支连坐整体跳过。
+        """
+        if name == "http_request":
+            method = (args.get("method") or "GET")
+            url = args.get("url") or ""
+            body = args.get("data") or args.get("body") or ""
+            block = self._repro_block_reason(method, url, str(body))
+            if block:
+                return {"ok": False, "blocked": True, "error": block}
+            return executor.http_request(
+                url=url, method=method or "GET",
+                headers=args.get("headers") or {},
+                data=body,
+                follow_redirects=bool(args.get("follow_redirects", False)),
+                timeout=int(args.get("timeout") or 20))
+        if name == "run_shell":
+            cmd = str(args.get("command") or args.get("cmd") or "")
+            skip, _why = should_skip_live_replay(finding, cmd)
+            if skip:
+                return {"ok": False, "blocked": True,
+                        "error": "破坏性命令复现会话禁止现场执行，看 worker 留存证据"}
+            # 命令体里带写删动作（curl -X DELETE 等）也拦
+            if self._repro_block_reason("POST", "", cmd) and re.search(
+                    r"-X\s*(DELETE|PUT|PATCH)\b", cmd, re.I):
+                return {"ok": False, "blocked": True,
+                        "error": "命令含写/删动作，复现会话禁止现场执行，看 worker 留存证据"}
+            return executor.run_shell(cmd, timeout=args.get("timeout") or 60)
+        return {"ok": False,
+                "error": "复现会话只支持 http_request / run_shell，没有工具 %s —— 不要重复调用它，"
+                         "用这两个跑出结论后调 submit_reproduce" % name}
+

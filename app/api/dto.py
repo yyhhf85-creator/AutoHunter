@@ -24,6 +24,7 @@ class FofaConfigDTO(BaseModel):
     page_size: int = 100
     intent_mode: str = ""
     skip_site_recon: bool = False   # 单站协作：跳过入口盘点(site_map)侦察，省 token
+    allow_duplicate_hosts: bool = False  # 手动清单强制覆盖跨任务 host 去重
 
 
 class EngineConfigDTO(BaseModel):
@@ -39,7 +40,6 @@ class AuthBindingDTO(BaseModel):
     password: str = ""
     cookie: str = ""
     authorization: str = ""
-    headers: str = ""
     login_url: str = ""
     raw: str = ""
     note: str = ""
@@ -50,9 +50,10 @@ class CreateTaskRequest(BaseModel):
     src_type: str = "edusrc"
     vuln_types: list[str] = Field(default_factory=list)
     src_rules: str = ""
-    target_source: str = "fofa"
-    engine: str = ""                                           # 搜索引擎：fofa/quake/hunter/...
+    target_source: str = "pool"                                # pool=测绘资产库 / manual / both / site
+    engine: str = ""                                           # 兼容占位（Hunter 不再做测绘）
     fofa_query: str = ""
+    recon_job_id: str = ""                                     # 可选：只挖指定测绘任务筛出的资产
     manual_targets: list[str] = Field(default_factory=list)
     auth_bindings: list[AuthBindingDTO] = Field(default_factory=list)
     model_config_data: ModelConfigDTO = Field(default_factory=ModelConfigDTO)
@@ -87,6 +88,7 @@ class PartialFofaConfigDTO(BaseModel):
     page_size: Optional[int] = None
     intent_mode: Optional[str] = None
     skip_site_recon: Optional[bool] = None
+    allow_duplicate_hosts: Optional[bool] = None
 
 
 class PartialEngineConfigDTO(BaseModel):
@@ -100,8 +102,9 @@ class UpdateTaskRequest(BaseModel):
     vuln_types: Optional[list[str]] = None
     src_rules: Optional[str] = None
     target_source: Optional[str] = None
-    engine: Optional[str] = None                                 # 切换引擎
+    engine: Optional[str] = None                                 # 兼容占位
     fofa_query: Optional[str] = None
+    recon_job_id: Optional[str] = None
     manual_targets: Optional[list[str]] = None
     auth_bindings: Optional[list[AuthBindingDTO]] = None
     model_config_data: Optional[PartialModelConfigDTO] = None
@@ -148,6 +151,7 @@ class TaskResponse(BaseModel):
     target_source: str
     engine: str = ""
     fofa_query: str
+    recon_job_id: str = ""
     concurrency: int
     deepen_cap: int = 2
     auto_killsweep: bool = True
@@ -174,6 +178,10 @@ class LLMSettingsDTO(BaseModel):
     protocol: Optional[str] = None
     temperature: Optional[float] = None
     providers: Optional[list[dict[str, Any]]] = None
+    # 读图能力（可选）：enabled=False 时 worker 不注册 view_image，零额外 token
+    vision_enabled: Optional[bool] = None
+    vision_model: Optional[str] = None
+    vision_max_tokens: Optional[int] = None
 
 
 class FofaSettingsDTO(BaseModel):
@@ -205,6 +213,11 @@ class UiSettingsDTO(BaseModel):
     wallpaperUrl: Optional[str] = None
     wallpaperFit: Optional[str] = None
     wallpaperDim: Optional[float] = None
+    # 卡片透明度（0.3~1.0，1 = 不透明）：列表卡/任务卡/通杀卡的背景 alpha
+    cardAlpha: Optional[float] = None
+    # 玻璃模式：off 关闭 / liquid 液态玻璃 / solid 玻璃砖（减少透明度）
+    glassMode: Optional[str] = None
+    glass: Optional[bool] = None   # 兼容旧客户端
     saved: Optional[bool] = None
 
 

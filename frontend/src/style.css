@@ -49,6 +49,7 @@
 
   --wallpaper-dim: 0.28;
   --wallpaper-fit: cover;
+  --card-alpha: 1;
 
   --z-sticky: 30;
   --z-backdrop: 40;
@@ -156,17 +157,24 @@ html[data-wallpaper="on"] .topbar {
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
 }
-html[data-wallpaper="on"] {
-  --bg: oklch(20% 0.012 255 / 0.16);
-  --surface: oklch(24% 0.013 255 / 0.84);
-  --surface-2: oklch(28% 0.014 255 / 0.88);
-  --nav: oklch(22% 0.013 255 / 0.80);
+/* 壁纸模式下：表面色 = 主题原色 × --card-alpha。
+   card-alpha = 1 时等于原色（与改造前完全一致）；调小则所有用这些令牌的容器
+   ——卡片 / 列表面板 / 标签条 / 设置页 / 新建页 / 抽屉——一起变透，不会花屏。
+   注意：选择器必须写成 html[data-wallpaper][data-theme]，否则特异性 (0,1,1)
+   会输给 :root[data-theme="dark"] 的 (0,2,0)，整块规则等于没写。 */
+html[data-wallpaper="on"][data-theme="dark"] {
+  --bg:        color-mix(in oklch, oklch(20% 0.012 255) calc(var(--card-alpha) * 100%), transparent);
+  --surface:   color-mix(in oklch, oklch(24% 0.013 255) calc(var(--card-alpha) * 100%), transparent);
+  --surface-2: color-mix(in oklch, oklch(28% 0.014 255) calc(var(--card-alpha) * 100%), transparent);
+  --surface-3: color-mix(in oklch, oklch(31% 0.015 255) calc(var(--card-alpha) * 100%), transparent);
+  --nav:       color-mix(in oklch, oklch(22% 0.013 255) calc(var(--card-alpha) * 100%), transparent);
 }
 html[data-wallpaper="on"][data-theme="light"] {
-  --bg: oklch(98.5% 0.003 255 / 0.18);
-  --surface: oklch(100% 0 0 / 0.86);
-  --surface-2: oklch(97% 0.004 255 / 0.90);
-  --nav: oklch(96.5% 0.005 255 / 0.84);
+  --bg:        color-mix(in oklch, oklch(98.5% 0.003 255) calc(var(--card-alpha) * 100%), transparent);
+  --surface:   color-mix(in oklch, oklch(100% 0 0) calc(var(--card-alpha) * 100%), transparent);
+  --surface-2: color-mix(in oklch, oklch(97% 0.004 255) calc(var(--card-alpha) * 100%), transparent);
+  --surface-3: color-mix(in oklch, oklch(94% 0.005 255) calc(var(--card-alpha) * 100%), transparent);
+  --nav:       color-mix(in oklch, oklch(96.5% 0.005 255) calc(var(--card-alpha) * 100%), transparent);
 }
 @media (prefers-reduced-motion: reduce) {
   .ah-wallpaper { transition: none; }
@@ -1643,6 +1651,188 @@ main {
   align-items: center;
   justify-content: flex-start;
 }
+.vision-block {
+  grid-column: 1 / -1;
+  margin-top: 6px;
+  padding: 10px 11px;
+  border: 1px dashed color-mix(in oklch, var(--border) 80%, var(--muted));
+  border-radius: 8px;
+  display: grid;
+  gap: 8px;
+}
+.vision-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+.vision-toggle input {
+  margin-top: 3px;
+}
+.vision-toggle span {
+  display: grid;
+  gap: 2px;
+}
+.vision-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.vision-fields.disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+/* ===== 多选模式（复审队列 / 未提交共用） ===== */
+/* 列表默认不带勾选框：点「☑ 多选」进模式后，整张卡片就是命中区 */
+.btn-multi {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 8px;
+  padding: 5px 12px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.btn-multi:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-ink); }
+.btn-multi:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-multi.is-on { border-color: var(--accent); background: var(--accent-bg); color: var(--accent-ink); }
+.result-row.picked {
+  border-color: color-mix(in oklch, var(--accent) 65%, var(--border));
+  background: var(--accent-bg);
+  box-shadow: inset 3px 0 0 var(--accent);
+  transition: border-color .18s ease, background-color .18s ease, box-shadow .18s ease;
+}
+.row-pick {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  position: relative;
+  transition: border-color .12s, background-color .12s;
+}
+.result-row:hover .row-pick { border-color: color-mix(in oklch, var(--accent) 55%, var(--border)); }
+.row-pick.on { border-color: var(--accent); background: var(--accent); animation: pick-pop .18s cubic-bezier(.3, 1.4, .5, 1); }
+@keyframes pick-pop {
+  0%   { transform: scale(.62); }
+  60%  { transform: scale(1.14); }
+  100% { transform: scale(1); }
+}
+.row-pick.on::after {
+  content: "";
+  position: absolute;
+  left: 6.5px;
+  top: 3px;
+  width: 5px;
+  height: 10px;
+  border: solid #fff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+  animation: tick-in .16s .04s ease-out both;
+}
+@keyframes tick-in {
+  from { opacity: 0; transform: rotate(45deg) scale(.5); }
+  to   { opacity: 1; transform: rotate(45deg) scale(1); }
+}
+/* 进入/退出多选时工具条按钮渐入，避免"啪"一下换一排 */
+.btn-multi { animation: btn-fade .16s ease-out both; }
+@keyframes btn-fade { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; transform: none; } }
+.batch-modal-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: grid;
+  place-items: center;
+  z-index: 90;
+}
+.batch-modal {
+  width: min(680px, 92vw);
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg, #fff);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.bm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+.bm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.bm-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.bm-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.bm-list {
+  display: grid;
+  gap: 6px;
+  overflow-y: auto;
+  min-height: 0;
+  max-height: 46vh;
+}
+.bm-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.bm-row.result {
+  cursor: default;
+}
+.bm-row.result.ok { border-color: color-mix(in oklch, var(--ok) 45%, var(--border)); }
+.bm-row.result.fail { border-color: color-mix(in oklch, var(--danger) 45%, var(--border)); }
+.bm-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.bm-title a { color: inherit; }
+.bm-sev {
+  flex: 0 0 auto;
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+.bm-mark { flex: 0 0 auto; font-weight: 700; }
+.bm-row.result.ok .bm-mark { color: var(--ok); }
+.bm-row.result.fail .bm-mark { color: var(--danger); }
+.bm-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.bm-warn { color: var(--warn); font-size: 12px; margin-right: auto; }
 .settings-test-result {
   display: grid;
   gap: 8px;
@@ -1786,27 +1976,6 @@ main {
   left: 50%;
   transform: translateX(-50%);
   bottom: calc(72px + env(safe-area-inset-bottom, 0px));
-}
-
-/* 工作目录卡片内的 /tmp 区块 */
-.workdir-subpanel {
-  margin-top: 4px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
-}
-.workdir-subpanel-head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-}
-.workdir-subpanel-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink);
-}
-.workdir-subpanel-path {
-  font-size: 12px;
-  color: var(--muted, #888);
 }
 
 /* ---------- 工作目录管理 ---------- */
@@ -4089,26 +4258,864 @@ main {
   background: rgba(255, 215, 0, 0.16);
 }
 
-/* 待挖域名。双类选择器避免被 .drawer 基础宽度盖住。思路来自 jacketser PR #95。 */
-.will-scan-btn b { color: var(--accent); font-weight: 700; }
-.ws-sub { font-size: 12px; font-weight: 400; color: var(--faint); }
-.drawer.will-scan-drawer { width: min(560px, 94vw); }
-.will-scan-drawer .trace-head .copy {
-  white-space: nowrap;
-  padding: 5px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--ink);
-  font-size: 12px;
+/* ==========================================================================
+   液态玻璃卡（乳白玻璃 + 颗粒噪点）—— 参考 Conference Dashboard 那套材质
+   材质 = 半透乳白底（暗色半透墨）+ blur(8px) saturate(1.8)
+          + 1px 亮边 + 内嵌 1px 顶部高光 + 柔和双层投影 + feTurbulence 颗粒
+   表面由 glass.js 运行时自动打标 .ah-glass（小元件额外带 .ah-glass-sm）
+   ========================================================================== */
+:root {
+  --glass-bg: rgba(255, 255, 255, 0.82);
+  --glass-border: rgba(0, 0, 0, 0.07);
+  --glass-inset: rgba(255, 255, 255, 0.85);
+  --glass-blur: 14px;
+  --glass-sat: 1.8;
+  --glass-radius: 36px;
+  --glass-radius-sm: 20px;
+  --glass-grain: 0.09;
+  --glass-ctl: rgba(255, 255, 255, 0.70);   /* 控件底色（浅色主题=乳白） */
+  --glass-dim: 1.08;         /* 亮色：把背景提亮（不是压暗） */
+  --glass-min-alpha: 0.08;   /* 亮色：几乎不设地板，滑杆给多少就是多少 */
+  --drawer-card-fill: 0.58;  /* 亮色抽屉内容卡 */
+  --glass-max-bright: 1.14;  /* 亮色：提亮上限，别把壁纸漂白 */
+  --glass-ease: cubic-bezier(.22, 1, .36, 1);
+  --glass-shadow:
+    0 4px 24px rgba(0, 0, 0, 0.06),
+    0 1px 4px rgba(0, 0, 0, 0.04),
+    inset 0 1px 0 var(--glass-inset);
+  --glass-shadow-hover:
+    0 16px 44px rgba(0, 0, 0, 0.16),
+    0 2px 10px rgba(0, 0, 0, 0.06),
+    inset 0 1px 0 var(--glass-inset);
 }
-.will-scan-drawer .trace-head .copy:hover { border-color: var(--accent); color: var(--accent); }
-.will-scan-list { list-style: none; margin: 0; padding: 0 6px; flex: 1; overflow-y: auto; }
-.ws-row { display: flex; align-items: center; gap: 8px; padding: 7px 14px; border-bottom: 1px solid var(--border-soft); }
-.ws-row:hover { background: var(--surface-2); }
-.ws-host { flex: 1; min-width: 0; font-family: "IBM Plex Mono", monospace; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ws-badge { flex: none; font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); }
-.ws-badge.scanning { color: var(--accent); border-color: var(--accent); }
-.ws-badge.queued { color: var(--muted); }
-.ws-count { flex: none; font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
-.asset-strip { display: flex; align-items: center; gap: 8px; margin: 8px 0 12px; }
+html[data-theme="dark"] {
+  --glass-bg: rgba(0, 0, 0, 0.42);
+  --glass-border: rgba(255, 255, 255, 0.10);
+  --glass-inset: rgba(255, 255, 255, 0.34);
+  --glass-dim: 0.60;         /* 暗色：把透过来的背景压暗 */
+  --glass-min-alpha: 0.08;   /* 暗色：几乎不设地板 */
+  --drawer-card-fill: 0.66;  /* 暗色抽屉内容卡 */
+  --glass-max-bright: 0.70;  /* 暗色：背景最多压到 70%，再透也不会一片白 */
+  --glass-ctl: rgba(255, 255, 255, 0.085);  /* 暗色控件：略提亮，才能从玻璃面板里浮出来 */
+}
+
+/* ---------- 液态玻璃 ---------- */
+html[data-glass="liquid"] .ah-glass {
+  background: color-mix(
+    in oklch,
+    var(--glass-bg) calc(max(var(--card-alpha), var(--glass-min-alpha)) * 100%),
+    transparent
+  ) !important;
+  /* 压暗强度跟着「卡片透明度」一起缩放：
+     alpha=1 时用满 --glass-dim（0.6），alpha 越低压暗越少，
+     否则底色已经透了、背景却被 brightness 压黑，还是一块实心板。 */
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat))
+    brightness(min(calc(1 - (1 - var(--glass-dim)) * var(--card-alpha)), var(--glass-max-bright)));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat))
+    brightness(min(calc(1 - (1 - var(--glass-dim)) * var(--card-alpha)), var(--glass-max-bright)));
+  border: 1px solid var(--glass-border) !important;
+  border-radius: var(--glass-radius);
+  box-shadow: var(--glass-shadow);
+  transition:
+    transform .4s var(--glass-ease),
+    box-shadow .4s var(--glass-ease),
+    border-color .4s var(--glass-ease),
+    background-color .4s var(--glass-ease);
+}
+html[data-glass="liquid"] .ah-glass.ah-glass-sm {
+  border-radius: var(--glass-radius-sm);
+}
+
+/* 颗粒：feTurbulence 生成噪点，composite in 裁到卡面，overlay 叠加 */
+html[data-glass="liquid"] .ah-glass::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: #fff;
+  filter: url(#ah-glass-noise);
+  opacity: var(--glass-grain);
+  mix-blend-mode: overlay;
+  z-index: 2;
+}
+
+/* 悬浮：只给「小卡片/列表行」轻微上浮。
+   大面板（列表容器/看板列/日志/设置面板/抽屉/标签条）一律不动 —— 它们面积大、
+   又叠着 backdrop-filter 与颗粒滤镜，一变形就要整层重新光栅化，鼠标进出会卡顿；
+   满宽元素被 scale 放大还会溢出，看起来"比例不对"。 */
+@media (hover: hover) {
+  html[data-glass="liquid"] .ah-glass-sm:hover,
+  html[data-glass="liquid"] :is(.metric-card, .task-card, .create-block):hover {
+    transform: translateY(-2px);
+    box-shadow: var(--glass-shadow-hover);
+    border-color: color-mix(in oklch, var(--glass-border) 140%, white);
+  }
+  html[data-glass="liquid"] .ah-glass-sm:active {
+    transform: translateY(0);
+  }
+}
+
+/* 这些结构性容器：永不位移/缩放，交给 glass.js 之外的 CSS 兜底 */
+html[data-glass="liquid"] :is(
+  .topbar, .topbar-row, .topbar-nav, .topbar-tools, .tabs,
+  .list-panel, .board-col, .event-log,
+  .settings-summary, .settings-health, .settings-actions, .mission-hero
+) {
+  transform: none !important;
+}
+/* 注意：.drawer 不在这份名单里 —— 它的 transform 是推拉入退场用的，
+   列进来会把动画直接压成"瞬间出现"。 */
+
+/* 玻璃砖（减少透明度）：实底、无模糊、无颗粒 */
+html[data-glass="solid"] .ah-glass {
+  background: var(--surface) !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid color-mix(in oklch, white 12%, var(--border)) !important;
+  border-radius: var(--glass-radius);
+  box-shadow: inset 0 1px 0 oklch(100% 0 0 / 0.08), 0 6px 18px oklch(0% 0 0 / 0.28);
+}
+html[data-glass="solid"] .ah-glass.ah-glass-sm {
+  border-radius: var(--glass-radius-sm);
+}
+html[data-glass="solid"] .ah-glass::after { display: none; }
+
+/* 减少动态效果 */
+@media (prefers-reduced-motion: reduce) {
+  html[data-glass="liquid"] .ah-glass,
+  html[data-glass="liquid"] .ah-glass:hover {
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
+/* ==========================================================================
+   抽屉（漏洞卡片半窗）：玻璃化 + 更顺的入退场
+   —— 之前 .drawer 是实底 var(--surface)，且 glass.js 因为 visibility:hidden
+      把它跳过了，所以点开时完全没有玻璃感。
+   ========================================================================== */
+
+/* 入场/退场：右滑 + 轻微缩放 + 透明度，缓动带一点回弹 */
+.drawer {
+  transform: translateX(102%) scale(.985);
+  opacity: 0;
+  transition:
+    transform .46s cubic-bezier(.22, 1, .36, 1),
+    opacity .30s ease,
+    visibility 0s linear .46s;
+}
+.drawer.open {
+  transform: translateX(0) scale(1);
+  opacity: 1;
+  transition:
+    transform .46s cubic-bezier(.22, 1, .36, 1),
+    opacity .34s ease,
+    visibility 0s linear 0s;
+}
+/* 遮罩：淡入 + 轻微模糊，压暗更有层次（v-if 挂载，用 animation 而不是 transition） */
+.drawer-mask {
+  animation: fade .34s ease both;
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+}
+
+/* 玻璃模式下：左侧大圆角、内部工具条也换成半透，别在玻璃里嵌一块实心板 */
+html[data-glass="liquid"] .drawer {
+  border-radius: 30px 0 0 30px;
+  border-right: 0;
+  transition:
+    transform .46s cubic-bezier(.22, 1, .36, 1),
+    opacity .30s ease,
+    visibility 0s linear .46s !important;
+}
+html[data-glass="liquid"] .drawer.open {
+  transition:
+    transform .46s cubic-bezier(.22, 1, .36, 1),
+    opacity .34s ease,
+    visibility 0s linear 0s !important;
+}
+html[data-glass="liquid"] .drawer .md-toolbar,
+html[data-glass="liquid"] .drawer .review-bar,
+html[data-glass="liquid"] .drawer .deepen-box {
+  background: color-mix(in oklch, white 7%, transparent);
+  backdrop-filter: blur(8px) saturate(1.6);
+  -webkit-backdrop-filter: blur(8px) saturate(1.6);
+}
+html[data-glass="liquid"] .drawer .md-toolbar {
+  border-bottom-color: color-mix(in oklch, white 14%, transparent);
+}
+html[data-glass="liquid"] .drawer .review-bar {
+  border-top-color: color-mix(in oklch, white 14%, transparent);
+}
+
+/* 玻璃砖模式下抽屉保持实底，避免半透看穿内容 */
+html[data-glass="solid"] .drawer {
+  border-radius: 30px 0 0 30px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drawer, .drawer.open, .drawer-mask {
+    transition: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+  }
+}
+
+/* 抽屉再透一点：大面板在页面之上，不需要像小卡那么实 */
+html[data-glass="liquid"] .drawer {
+  /* 这里也必须乘 --card-alpha，否则抽屉会无视「卡片透明度」滑杆，永远同一个不透明度 */
+  background: color-mix(
+    in oklch,
+    var(--glass-bg) calc(max(var(--card-alpha), var(--glass-min-alpha)) * 100%),
+    transparent
+  ) !important;
+}
+/* 顶部一道柔光，撑住"液态"的质感 */
+html[data-glass="liquid"] .drawer::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 220px;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .10), rgba(255, 255, 255, 0) 100%);
+  z-index: 3;
+}
+/* 抽屉里的表格/描述块：去掉实心底，让玻璃连成一片 */
+html[data-glass="liquid"] .drawer :is(.report-brief, .report-md, .md-table, .report-brief-main, .report-brief-side) {
+  background-color: transparent !important;
+}
+
+/* 玻璃套玻璃会不断叠加（每层 42% 黑），抽屉里几十个块叠下来就成实心板。
+   这里把「父级已是 .ah-glass 的子玻璃」压平：只留细边，不再加底色/模糊/阴影，
+   让整个抽屉看起来是一整块玻璃。 */
+html[data-glass="liquid"] .ah-glass .ah-glass {
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+  border-color: color-mix(in oklch, white 9%, transparent) !important;
+}
+html[data-glass="liquid"] .ah-glass .ah-glass::after {
+  display: none;   /* 颗粒只在最外层出现，否则叠成噪点 */
+}
+
+/* ==========================================================================
+   队列容器不再包一层圆角玻璃：列表外框全透，让每张卡片各自成为玻璃块
+   ========================================================================== */
+html[data-glass="liquid"] :is(.list-panel, .queue-panel, .finding-list) {
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+}
+html[data-glass="liquid"] :is(.list-panel, .queue-panel, .finding-list)::after {
+  display: none;
+}
+/* 列表头（"复审队列 / 待复审 N 条"）也只保留文字，不要框 */
+html[data-glass="liquid"] :is(.list-panel, .queue-panel) :is(.list-head, .submit-toolbar) {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+/* 低透明度下白字压在花壁纸上看不清：给卡面文字补一点点投影（不增加底色） */
+html[data-glass="liquid"][data-theme="dark"] :is(
+  .result-row, .task-card, .metric-card, .killsweep-card, .worker-card,
+  .create-block, .list-head, .submit-toolbar, .md-toolbar, .review-bar
+) {
+  text-shadow: 0 1px 3px oklch(0% 0 0 / 0.55);
+}
+
+/* ==========================================================================
+   控件也统一成玻璃：中性按钮/输入框补玻璃底；
+   所有按钮（含带品牌色的 启动/通过/不通过）统一同一套按压动效，
+   免得一个页面里一半是玻璃、一半是扁平方块。
+   ========================================================================== */
+html[data-glass="liquid"] .ah-glass-ctl {
+  background: color-mix(in oklch, var(--glass-ctl) calc(var(--card-alpha) * 100%), transparent) !important;
+  backdrop-filter: blur(10px) saturate(1.6)
+    brightness(min(calc(1 - (1 - var(--glass-dim)) * var(--card-alpha)), var(--glass-max-bright)));
+  -webkit-backdrop-filter: blur(10px) saturate(1.6)
+    brightness(min(calc(1 - (1 - var(--glass-dim)) * var(--card-alpha)), var(--glass-max-bright)));
+  border-color: var(--glass-border) !important;
+  /* 不要动圆角：按钮原本的圆角（胶囊 / 8px / 10px）各不相同，
+     统一成 20px 会让它"点一下变成圆角矩形"。 */
+  box-shadow:
+    inset 0 1px 0 var(--glass-inset),
+    0 2px 8px rgba(0, 0, 0, .12);
+  transition:
+    transform .28s var(--glass-ease),
+    background-color .28s var(--glass-ease),
+    border-color .28s var(--glass-ease),
+    box-shadow .28s var(--glass-ease);
+}
+
+/* 所有可点控件：同一套「悬浮上浮 / 按下回弹」 */
+html[data-glass="liquid"] :is(button, .navbtn, .mini-action, .head-action, a.token-switch, a.theme-toggle) {
+  transition:
+    transform .28s var(--glass-ease),
+    background-color .24s ease,
+    border-color .24s ease,
+    box-shadow .24s ease;
+}
+html[data-glass="liquid"] :is(button, .navbtn, .mini-action, .head-action, a.token-switch, a.theme-toggle):hover {
+  transform: translateY(-1px);
+}
+html[data-glass="liquid"] :is(button, .navbtn, .mini-action, .head-action, a.token-switch, a.theme-toggle):active {
+  transform: scale(.965);
+}
+html[data-glass="liquid"] :is(button, .navbtn, .mini-action):disabled {
+  transform: none;
+  opacity: .45;
+}
+
+/* 玻璃砖模式下控件保持实底，仅保留动效 */
+html[data-glass="solid"] .ah-glass-ctl {
+  background: var(--surface) !important;
+  backdrop-filter: none;
+  border-color: color-mix(in oklch, white 12%, var(--border)) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .08);
+}
+
+
+
+/* 控件进入选中态时，别被玻璃底盖掉（兜底，防漏标的情况） */
+html[data-glass="liquid"] :is(.ah-glass-ctl.active, .ah-glass-ctl.is-on) {
+  background: color-mix(in oklch, var(--accent-bg) 60%, var(--surface)) !important;
+  color: var(--ink) !important;
+}
+
+/* 设置页每个分组块（fieldset.settings-block）：用浅色磨砂，别用深色底，
+   否则在暗色页面下半区看起来就是一块黑板、完全没玻璃感。 */
+html[data-glass="liquid"] .settings-block,
+html[data-glass="liquid"] .settings-actions {
+  background: color-mix(in oklch, white calc(var(--card-alpha) * 14%), transparent) !important;
+  backdrop-filter: blur(12px) saturate(1.6)
+    brightness(calc(1 - (1 - var(--glass-dim)) * var(--card-alpha))) !important;
+  -webkit-backdrop-filter: blur(12px) saturate(1.6)
+    brightness(calc(1 - (1 - var(--glass-dim)) * var(--card-alpha))) !important;
+  border: 1px solid color-mix(in oklch, white 12%, transparent) !important;
+  border-radius: 24px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .16),
+    0 10px 30px rgba(0, 0, 0, .22);
+}
+
+/* ==========================================================================
+   设置页切分组：进场动画
+   v-show 从 display:none 变回可见时，animation 会重新从头播放，
+   所以每个分组块进来都有一次淡入 + 上浮。
+   ========================================================================== */
+@keyframes ah-settings-in {
+  from { opacity: 0; transform: translateY(10px) scale(.995); }
+  to   { opacity: 1; transform: none; }
+}
+html[data-glass] .settings-block,
+html[data-glass] .settings-actions {
+  animation: ah-settings-in .42s cubic-bezier(.22, 1, .36, 1) both;
+}
+/* 同组内的多个块错开一点，形成层次 */
+html[data-glass] .settings-block:nth-of-type(2) { animation-delay: .05s; }
+html[data-glass] .settings-block:nth-of-type(3) { animation-delay: .1s; }
+html[data-glass] .settings-actions { animation-delay: .08s; }
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-glass] .settings-block,
+  html[data-glass] .settings-actions { animation: none !important; }
+}
+
+/* ==========================================================================
+   漏洞抽屉（半窗）：内容进场 + 行悬浮高亮 + 顶部流光
+   ========================================================================== */
+@keyframes ah-drawer-item-in {
+  from { opacity: 0; transform: translateY(12px); }
+  to   { opacity: 1; transform: none; }
+}
+/* 抽屉打开时，内部几个主块依次浮现 */
+.drawer.open .drawer-content > * {
+  animation: ah-drawer-item-in .5s cubic-bezier(.22, 1, .36, 1) both;
+}
+.drawer.open .drawer-content > *:nth-child(2) { animation-delay: .06s; }
+.drawer.open .drawer-content > *:nth-child(3) { animation-delay: .12s; }
+.drawer.open .drawer-content > *:nth-child(4) { animation-delay: .18s; }
+
+/* 抽屉内表格行：悬浮给一层微光，读长报告时容易定位 */
+html[data-glass="liquid"] .drawer tbody tr,
+html[data-glass="liquid"] .drawer .ev {
+  transition: background-color .25s ease, border-color .25s ease;
+}
+html[data-glass="liquid"] .drawer tbody tr:hover,
+html[data-glass="liquid"] .drawer .ev:hover {
+  background-color: color-mix(in oklch, white 7%, transparent);
+}
+
+/* 顶部流光：沿抽屉上缘缓慢滑动的高光，强化"液态" */
+html[data-glass="liquid"] .drawer::before {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, .12), rgba(255, 255, 255, 0) 100%),
+    linear-gradient(100deg, transparent 30%, rgba(255, 255, 255, .10) 48%, transparent 66%);
+  background-size: 100% 100%, 220% 100%;
+  animation: ah-drawer-sheen 7s ease-in-out infinite;
+}
+@keyframes ah-drawer-sheen {
+  0%, 100% { background-position: 0 0, 130% 0; }
+  50%      { background-position: 0 0, -30% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drawer.open .drawer-content > * { animation: none !important; }
+  html[data-glass="liquid"] .drawer::before { animation: none !important; }
+}
+
+/* ==========================================================================
+   抽屉字段块（漏洞类型/归属单位/…）：原来写死 5 列，实际有 6~8 个字段，
+   第二行就错位了。改成自适应等宽网格 + 统一高度，并补玻璃质感与悬浮反馈。
+   ========================================================================== */
+.report-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+  align-items: stretch;
+}
+.report-facts > div {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
+  min-height: 64px;
+  min-width: 0;
+  padding: 11px 13px;
+  border-radius: 14px;
+  background: color-mix(in oklch, var(--surface) 58%, transparent);
+  border: 1px solid color-mix(in oklch, white 16%, var(--border-soft));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .12);
+  transition:
+    transform .3s cubic-bezier(.22, 1, .36, 1),
+    background-color .3s ease,
+    border-color .3s ease,
+    box-shadow .3s ease;
+}
+html[data-glass="liquid"] .report-facts > div {
+  backdrop-filter: blur(8px) saturate(1.5);
+  -webkit-backdrop-filter: blur(8px) saturate(1.5);
+}
+.report-facts > div:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in oklch, white 30%, var(--border-soft));
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, .18),
+    inset 0 1px 0 rgba(255, 255, 255, .22);
+}
+.report-facts span {
+  margin-bottom: 0;
+  letter-spacing: .02em;
+}
+.report-facts b {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ==========================================================================
+   抽屉改成「透明底 + 内容块各自是玻璃卡片」，和复审队列卡片同一套材质
+   ========================================================================== */
+html[data-glass="liquid"] .drawer {
+  /* 抽屉本体只留一层很淡的纱，不再是一块整板 */
+  background: color-mix(in oklch, var(--glass-bg) calc(var(--card-alpha) * 26%), transparent) !important;
+  backdrop-filter: blur(10px) saturate(1.35)
+    brightness(min(calc(1 - (1 - var(--glass-dim)) * var(--card-alpha)), var(--glass-max-bright))) !important;
+  -webkit-backdrop-filter: blur(10px) saturate(1.35)
+    brightness(min(calc(1 - (1 - var(--glass-dim)) * var(--card-alpha)), var(--glass-max-bright))) !important;
+  border-left: 1px solid color-mix(in oklch, white 12%, transparent) !important;
+}
+
+/* 抽屉里的每个内容块 = 一张玻璃卡片 */
+html[data-glass="liquid"] :is(.report-scroll > section, .report-scroll > article, .report-scroll > div) {
+  background: color-mix(
+    in oklch,
+    var(--surface) calc(var(--card-alpha) * var(--drawer-card-fill) * 100%),
+    transparent
+  ) !important;
+  border: 1px solid color-mix(in oklch, white 14%, transparent) !important;
+  border-radius: 20px;
+  padding: 18px 20px;
+  margin-bottom: 14px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .14),
+    0 10px 28px rgba(0, 0, 0, .16);
+  backdrop-filter: blur(10px) saturate(1.45);
+  -webkit-backdrop-filter: blur(10px) saturate(1.45);
+  transition:
+    transform .3s cubic-bezier(.22, 1, .36, 1),
+    box-shadow .3s ease,
+    border-color .3s ease;
+}
+html[data-glass="liquid"] :is(.report-scroll > section, .report-scroll > article):hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in oklch, white 24%, transparent) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .2),
+    0 16px 40px rgba(0, 0, 0, .24);
+}
+
+/* 块内的嵌套容器不要再叠底色（否则又是越套越黑） */
+html[data-glass="liquid"] :is(.report-scroll > section, .report-scroll > article) :is(
+  .report-brief, .report-facts > div, .markdown-body > *, .report-assistant
+) {
+  background-color: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+/* 字段块保留自己的玻璃感（它是并列的小卡片，不是嵌套容器） */
+html[data-glass="liquid"] .report-facts > div {
+  background: color-mix(
+    in oklch,
+    var(--surface) calc(max(var(--card-alpha), var(--glass-min-alpha)) * 40%),
+    transparent
+  ) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .12) !important;
+}
+
+/* 遮罩按主题分档：亮色下 0.5 的黑罩太重，外面看着发闷 */
+html[data-theme="light"] .drawer-mask {
+  background: oklch(0% 0 0 / 0.20) !important;
+  backdrop-filter: blur(2px);
+}
+html[data-theme="dark"] .drawer-mask {
+  background: oklch(0% 0 0 / 0.40) !important;
+}
+/* ==========================================================================
+   抽屉：乳白磨砂底（用户指定）
+   亮色 = 乳白玻璃；暗色 = 深磨砂，保持同一套"奶感"层次
+   ========================================================================== */
+html[data-theme="light"][data-glass="liquid"] .drawer {
+  background: rgba(255, 255, 255, 0.74) !important;
+  backdrop-filter: blur(26px) saturate(1.55) !important;
+  -webkit-backdrop-filter: blur(26px) saturate(1.55) !important;
+  border-left: 1px solid rgba(255, 255, 255, 0.85) !important;
+  box-shadow: -24px 0 60px rgba(0, 0, 0, 0.10) !important;
+}
+html[data-theme="dark"][data-glass="liquid"] .drawer {
+  background: rgba(18, 18, 22, 0.66) !important;
+  backdrop-filter: blur(26px) saturate(1.5) !important;
+  -webkit-backdrop-filter: blur(26px) saturate(1.5) !important;
+  border-left: 1px solid rgba(255, 255, 255, 0.12) !important;
+}
+
+/* 乳白底上的内容卡：再提一档白，形成"白上白"的层次 */
+html[data-theme="light"][data-glass="liquid"] :is(.report-scroll > section, .report-scroll > article) {
+  background: rgba(255, 255, 255, 0.62) !important;
+  border-color: rgba(0, 0, 0, 0.06) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 8px 24px rgba(0, 0, 0, 0.06) !important;
+}
+html[data-theme="light"][data-glass="liquid"] .report-facts > div {
+  background: rgba(255, 255, 255, 0.55) !important;
+  border-color: rgba(0, 0, 0, 0.06) !important;
+}
+/* 工具条/底部裁决条也跟着乳白，别在奶白面板上留两条深色板 */
+html[data-theme="light"][data-glass="liquid"] :is(.drawer .md-toolbar, .drawer .review-bar, .drawer .deepen-box) {
+  background: rgba(255, 255, 255, 0.55) !important;
+  border-color: rgba(0, 0, 0, 0.06) !important;
+}
+
+/* ==========================================================================
+   亮色模式下「灰色小字」对比度太低（压在磨砂玻璃上基本看不见）：
+   统一压深一档，并给一点点白描边提升分离度。不删除任何提示文案。
+   ========================================================================== */
+html[data-theme="light"] .settings-view :is(
+  small, .muted, .field-hint, .settings-note, .settings-summary-head small
+) {
+  color: var(--muted) !important;
+}
+
+/* 说明性的小字（不带 .muted 的那些）也一并压深 */
+html[data-theme="light"] .settings-view label > small,
+html[data-theme="light"] .settings-view .create-field > small,
+html[data-theme="light"] .settings-view .form > small {
+  color: var(--muted) !important;
+}
+
+/* 暗色下这些小字同样偏灰，提到 78% 更清楚 */
+html[data-theme="dark"] .settings-view :is(
+  small, .muted, .field-hint, .settings-note
+) {
+  color: var(--muted) !important;
+}
+
+/* 标签页右侧的说明（颜色与背景 / LLM 通道 …）也提一档 */
+html[data-theme="light"] .settings-nav small {
+  color: var(--muted) !important;
+}
+html[data-theme="dark"] .settings-nav small {
+  color: var(--muted) !important;
+}
+
+/* ==========================================================================
+   表单密集区（设置页）不跟「卡片透明度」滑杆：文字多的地方必须有足够的底，
+   否则壁纸花纹直接顶穿文字。看板/卡片仍然跟滑杆走 —— 那里是浏览，不是精读。
+   ========================================================================== */
+/* 设置页的面板和看板卡片用同一套玻璃（不再单独加厚），
+   这样左栏看起来就和 Worker Matrix 那张一致：细边 + 通到底。 */
+html[data-glass="liquid"] .settings-view :is(
+  .settings-block, .settings-panel, .settings-summary, .settings-form, .settings-actions
+) {
+  background: color-mix(
+    in oklch,
+    var(--glass-bg) calc(max(var(--card-alpha), var(--glass-min-alpha)) * 100%),
+    transparent
+  ) !important;
+  border: 1px solid var(--glass-border) !important;
+  backdrop-filter: blur(36px) saturate(1.25)
+    brightness(min(calc(1 - (1 - var(--glass-dim)) * var(--card-alpha)), var(--glass-max-bright))) !important;
+  -webkit-backdrop-filter: blur(36px) saturate(1.25)
+    brightness(min(calc(1 - (1 - var(--glass-dim)) * var(--card-alpha)), var(--glass-max-bright))) !important;
+}
+/* 输入框也是玻璃，只是模糊稍小、底稍厚一点点，保证框里读得清 */
+html[data-glass="liquid"] .settings-view :is(input, select, textarea).ah-glass-ctl {
+  background: color-mix(in oklch, var(--surface) calc(var(--card-alpha) * 68%), transparent) !important;
+  backdrop-filter: blur(28px) saturate(1.2) !important;
+  -webkit-backdrop-filter: blur(28px) saturate(1.2) !important;
+}
+
+/* ==========================================================================
+   设置页左侧列表：改成任务列表那种「细边 + 几乎透明」的行
+   （只动这一块，看板/抽屉保持原样）
+   ========================================================================== */
+html[data-glass="liquid"] .settings-nav > * {
+  background: color-mix(in oklch, var(--surface) calc(var(--card-alpha) * 55%), transparent) !important;
+  border: 1px solid color-mix(in oklch, white 13%, transparent) !important;
+  border-radius: 12px;
+  box-shadow: none !important;
+  backdrop-filter: blur(22px) saturate(1.15) !important;
+  -webkit-backdrop-filter: blur(22px) saturate(1.15) !important;
+  transition:
+    transform .28s cubic-bezier(.22, 1, .36, 1),
+    background-color .24s ease,
+    border-color .24s ease;
+}
+html[data-glass="liquid"] .settings-nav > *:hover {
+  background: color-mix(in oklch, var(--surface) calc(var(--card-alpha) * 85%), transparent) !important;
+  border-color: color-mix(in oklch, white 26%, transparent) !important;
+  transform: translateY(-1px);
+}
+/* 选中项：描边提亮 + 极淡强调色，不用实心白底 */
+html[data-glass="liquid"] .settings-nav > .active {
+  background: color-mix(
+    in oklch,
+    var(--accent-bg) calc(var(--card-alpha) * 45%),
+    color-mix(in oklch, var(--surface) calc(var(--card-alpha) * 16%), transparent)
+  ) !important;
+  border-color: color-mix(in oklch, var(--accent) 55%, transparent) !important;
+}
+
+/* 下面两张状态卡（LLM 19 个端点 / 测绘 fofa·700 页）同样细边透明 */
+html[data-glass="liquid"] .settings-health {
+  background: color-mix(in oklch, var(--surface) calc(var(--card-alpha) * 12%), transparent) !important;
+  border: 1px solid color-mix(in oklch, white 13%, transparent) !important;
+  border-radius: 12px;
+  box-shadow: none !important;
+  backdrop-filter: blur(22px) saturate(1.15) !important;
+  -webkit-backdrop-filter: blur(22px) saturate(1.15) !important;
+}
+
+/* ============================================================
+   资产测绘 Agent 页面（复用既有主题变量，明暗/玻璃主题自动适配）
+   ============================================================ */
+.recon-view .recon-new-btn { border-color: var(--select-border); color: var(--accent-ink); }
+.recon-stats {
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px; margin-bottom: 18px;
+}
+@media (max-width: 900px) { .recon-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.recon-stat {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  padding: 12px 14px; text-align: left; cursor: pointer;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  color: var(--ink); transition: border-color .14s ease, background-color .14s ease;
+}
+.recon-stat:hover { border-color: var(--faint); background: var(--surface-2); }
+.recon-stat.active { border-color: var(--accent); background: var(--accent-bg); }
+.recon-stat .rs-label { font-size: 12px; color: var(--muted); }
+.recon-stat b { font-size: 22px; font-weight: 600; line-height: 1.15; }
+.recon-stat small { font-size: 11.5px; color: var(--faint); }
+.recon-stat.pool-standard b { color: var(--danger); }
+.recon-stat.pool-pending_audit b { color: var(--warn); }
+.recon-stat.pool-unreachable b { color: var(--info); }
+.recon-stat.pool-rejected b { color: var(--muted); }
+
+.recon-panel, .recon-section {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px 18px; margin-bottom: 16px;
+}
+.recon-panel-head, .recon-section-head {
+  display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px; flex-wrap: wrap;
+}
+.recon-panel-head b, .recon-section-head b { font-size: 14.5px; }
+.recon-panel-head small, .recon-section-head small { color: var(--muted); font-size: 12px; }
+.recon-form-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px;
+}
+.recon-form-grid .span2 { grid-column: 1 / -1; }
+.recon-form-grid label { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--ink-2); }
+.recon-form-grid input, .recon-form-grid select, .recon-form-grid textarea,
+.recon-filters input, .recon-filters select, .recon-audit-modal textarea {
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px;
+  background: var(--nav); color: var(--ink); font-size: 13px; font-family: inherit;
+}
+.recon-form-actions { display: flex; justify-content: flex-end; margin-top: 12px; }
+.recon-task-list { display: grid; gap: 10px; }
+.recon-task-card {
+  display: flex; justify-content: space-between; gap: 14px;
+  padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.recon-task-card.live { border-color: var(--ok); }
+.rt-main { min-width: 0; flex: 1; display: grid; gap: 5px; }
+.rt-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rt-title b { font-size: 14px; }
+.rt-query {
+  font-size: 12.5px; color: var(--ink-2); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  word-break: break-all;
+}
+.rt-query.current { color: var(--accent-ink); }
+.rt-progress { font-size: 12.5px; color: var(--muted); }
+.rt-meta { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--faint); }
+.rt-meta .rt-err { color: var(--danger); }
+.rt-actions { display: flex; align-items: flex-start; gap: 8px; flex-shrink: 0; }
+.recon-chip {
+  display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11.5px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+}
+.recon-filters { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.recon-filters input { flex: 1 1 240px; min-width: 180px; }
+.recon-pool-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.recon-pool-tabs button {
+  padding: 5px 11px; font-size: 12.5px; border-radius: 999px;
+  border: 1px solid var(--border); background: transparent; color: var(--muted); cursor: pointer;
+}
+.recon-pool-tabs button i { font-style: normal; font-size: 11px; opacity: .8; margin-left: 2px; }
+.recon-pool-tabs button.active { background: var(--accent-bg); border-color: var(--accent); color: var(--accent-ink); }
+
+.recon-table-wrap { overflow-x: auto; }
+.recon-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.recon-table th {
+  text-align: left; font-weight: 500; color: var(--muted); font-size: 11.5px;
+  padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap;
+}
+.recon-table td { padding: 10px; border-bottom: 1px solid var(--border-soft); vertical-align: top; }
+.recon-table tr.row-rejected td { opacity: .72; }
+.recon-table .col-asset { max-width: 300px; }
+.asset-host { color: var(--accent-ink); font-weight: 500; text-decoration: none; word-break: break-all; }
+.asset-host:hover { text-decoration: underline; }
+.asset-title { color: var(--ink); margin-top: 2px; }
+.asset-org { color: var(--faint); font-size: 11.5px; margin-top: 2px; }
+.score-num { font-size: 16px; font-variant-numeric: tabular-nums; }
+.score-num.hot { color: var(--danger); }
+.score-num.mid { color: var(--accent-ink); }
+.score-num.low { color: var(--muted); }
+.score-reason, .pool-reason { font-size: 11px; color: var(--faint); margin-top: 3px; line-height: 1.45; max-width: 190px; }
+.site-type {
+  display: inline-block; padding: 1px 7px; border-radius: 6px; font-size: 11.5px;
+  background: var(--surface-3); color: var(--ink-2); border: 1px solid var(--border);
+}
+.site-type.st-exposed { background: var(--danger-bg); color: var(--danger); border-color: transparent; }
+.site-type.st-dynamic_app { background: var(--info-bg); color: var(--info); border-color: transparent; }
+.site-type.st-spa { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+.type-conf { font-size: 11px; color: var(--faint); margin-top: 3px; }
+.col-owner small { display: block; color: var(--faint); font-size: 11px; margin-top: 2px; }
+.pool-badge {
+  display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px;
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--ink-2);
+}
+.pool-badge.pb-standard { background: var(--accent-bg); color: var(--accent-ink); border-color: transparent; }
+.pool-badge.pb-pending_audit { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+.pool-badge.pb-unreachable { background: var(--info-bg); color: var(--info); border-color: transparent; }
+.pool-badge.pb-rejected { background: var(--surface-3); color: var(--muted); border-color: transparent; }
+.pool-sub { font-size: 11px; color: var(--faint); margin-top: 3px; }
+.pool-sub.taken { color: var(--ok); }
+.col-actions { white-space: nowrap; }
+.col-actions .mini-action { margin-right: 4px; margin-bottom: 4px; }
+.mini-action.ok { color: var(--ok); border-color: color-mix(in oklch, var(--ok) 35%, var(--border)); }
+.recon-pager { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 12px; font-size: 12.5px; color: var(--muted); }
+
+/* 详情 / 设置 / 审计弹窗 */
+.recon-detail {
+  width: min(860px, 100%); max-height: min(86svh, 920px); overflow: auto;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+  display: flex; flex-direction: column;
+}
+.rd-head {
+  display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+  padding: 18px 20px 12px; border-bottom: 1px solid var(--border-soft);
+}
+.rd-head h3 { margin: 0 0 6px; font-size: 16px; word-break: break-all; }
+.rd-head p { margin: 0; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.rd-sub { color: var(--muted); font-size: 12px; }
+.rd-body { padding: 14px 20px; display: grid; gap: 14px; }
+.rd-block h4, .rd-subhead { margin: 0 0 8px; font-size: 13px; font-weight: 500; color: var(--ink); }
+.rd-line { margin: 0 0 6px; font-size: 12.5px; color: var(--ink-2); line-height: 1.65; word-break: break-word; }
+.rd-line.muted { color: var(--muted); }
+.rd-kv {
+  display: grid; grid-template-columns: 110px minmax(0, 1fr) 110px minmax(0, 1fr);
+  gap: 6px 10px; font-size: 12.5px; margin-bottom: 8px;
+}
+.rd-kv span { color: var(--muted); }
+.rd-kv b { font-weight: 500; color: var(--ink); word-break: break-all; }
+@media (max-width: 700px) { .rd-kv { grid-template-columns: 96px minmax(0, 1fr); } }
+.rd-code {
+  display: inline-block; margin: 2px 4px 2px 0; padding: 1px 6px; border-radius: 5px;
+  background: var(--surface-3); font-size: 11.5px; color: var(--ink-2); word-break: break-all;
+}
+.rd-signal { display: block; font-size: 12px; color: var(--ink-2); padding-left: 2px; margin-top: 2px; }
+.rd-hit { display: inline-block; margin: 2px 4px 2px 0; padding: 1px 7px; border-radius: 6px; background: var(--danger-bg); color: var(--danger); font-size: 11.5px; }
+.rd-checks { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.rd-checks th { text-align: left; color: var(--muted); font-weight: 500; padding: 5px 8px; border-bottom: 1px solid var(--border); }
+.rd-checks td { padding: 5px 8px; border-bottom: 1px solid var(--border-soft); color: var(--muted); word-break: break-all; }
+.rd-checks tr.hit td { color: var(--danger); background: var(--danger-bg); }
+.rd-foot {
+  display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px 16px;
+  border-top: 1px solid var(--border-soft);
+}
+.recon-config-modal .recon-engine-card {
+  border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; background: var(--surface-2);
+}
+.recon-engine-card .re-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 12.5px; }
+.recon-engine-card .re-head i { font-style: normal; font-size: 11px; color: var(--faint); }
+.recon-engine-card .re-head i.on { color: var(--ok); }
+.recon-engine-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.recon-engine-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.recon-engine-grid input { padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--nav); color: var(--ink); font-size: 12.5px; }
+.recon-audit-modal { width: min(520px, 100%); }
+.recon-audit-modal textarea { width: 100%; resize: vertical; font-family: inherit; }
+.recon-audit-reason { color: var(--muted); font-size: 12px; }
+.recon-audit-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+.create-source-select {
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px;
+  background: var(--nav); color: var(--ink); font-size: 13px;
+}
+
+
+/* 测绘运行健康条 & 任务编辑弹窗 */
+.recon-health {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px;
+  padding: 8px 12px; margin-bottom: 12px; font-size: 12px; color: var(--ink-2);
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.recon-health b { color: var(--ink); font-size: 12.5px; }
+.recon-health.warn { border-color: var(--warn); background: var(--warn-bg); }
+.recon-health .rh-bad { color: var(--danger); }
+.recon-edit-modal { width: min(520px, 100%); }
+.recon-edit-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); margin-top: 10px; }
+.recon-edit-field input, .recon-edit-field textarea {
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px;
+  background: var(--nav); color: var(--ink); font-size: 13px; font-family: inherit; resize: vertical;
+}
+.recon-edit-field input:disabled, .recon-edit-field textarea:disabled { opacity: .55; }
+.recon-edit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }

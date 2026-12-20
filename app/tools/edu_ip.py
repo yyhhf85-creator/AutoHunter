@@ -4,9 +4,12 @@
 改为查 https://www.ip138.com/iplookup.php?ip=…&action=2 。
 
 - 只查 IPv4；IPv6 直接无归属。
-- 结果按 IP 缓存在内存：同一地址不重复打 ip138。
-- 查询失败不缓存，下次还能自愈。
-- `school_name_no_dns` / peek 只读缓存，绝不在列表接口里同步打网。
+- 两级缓存：内存 dict（本进程）+ `owner_cache` 表（持久化，重启不丢）。
+  没有持久层时，容器每次重启后「非 compact 列表」都会把整页 IP 重新打 ip138
+  （0.45s 串行节流 + 单条 8s 超时），几十条就撞上网关 60s 超时 → 页面空白。
+- 成功结果按 IP 缓存 30 天（`OWNER_CACHE_TTL_DAYS`），失败结果负缓存 10 分钟
+  （`OWNER_CACHE_FAIL_TTL`），避免死 IP 每次打开都重试。
+- `school_name_no_dns` / peek 只读内存缓存，绝不在列表接口里同步打网。
 - 失败一律返回 None，不影响主流程。
 """
 from __future__ import annotations
@@ -22,11 +25,15 @@ from urllib.parse import quote
 
 import httpx
 
+from app.db import owner_cache as _owner_db
 from app.http_defaults import BROWSER_UA
 
 _IP138_URL = "https://www.ip138.com/iplookup.php"
 _MIN_INTERVAL = 0.45
 _HTTP_TIMEOUT = 8.0
+# 持久化缓存 TTL（秒）：成功 30 天、失败 10 分钟
+_OWNER_TTL_OK = float(os.environ.get("OWNER_CACHE_TTL_DAYS", "30") or 30) * 86400.0
+_OWNER_TTL_FAIL = float(os.environ.get("OWNER_CACHE_FAIL_TTL", "600") or 600)
 
 _cache: dict[str, dict] = {}
 _cache_lock = threading.Lock()
@@ -218,7 +225,7 @@ def source_url(ip: str) -> str:
 
 
 def _lookup_ip(ip: str) -> dict | None:
-    """查单个 IPv4。命中缓存直接返回；失败不写缓存。"""
+    """查单个 IPv4。内存缓存 → 持久化缓存 → 打 ip138（成功/失败都落库）。"""
     try:
         ip_obj = ipaddress.ip_address(ip)
     except ValueError:
@@ -228,11 +235,20 @@ def _lookup_ip(ip: str) -> dict | None:
     cached = _cache_get(ip)
     if cached is not None:
         return cached or None
+    # 持久化缓存：重启后仍然命中，避免整页 IP 重新打网
+    found, disk = _owner_db.get(ip, _OWNER_TTL_OK, _OWNER_TTL_FAIL)
+    if found:
+        if disk:
+            _cache_put(ip, disk)
+            return disk
+        return None  # 负缓存命中：窗口期内不再重试
     raw = _fetch_ip138(ip)
     if raw is None:
+        _owner_db.put(ip, None)  # 负缓存，防止死 IP 每次列表刷新都重打
         return None
     info = _info_from_raw(ip, raw)
     _cache_put(ip, info)
+    _owner_db.put(ip, info)
     return info
 
 

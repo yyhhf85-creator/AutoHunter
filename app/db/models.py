@@ -4,12 +4,18 @@
 """
 from __future__ import annotations
 
+from app.timeutil import utcnow_naive
+
 import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import (
-    JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, text,
+    JSON as _SAJSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, text,
 )
+from sqlalchemy.dialects.postgresql import JSONB as _PGJSONB
+
+# 跨库 JSON：PostgreSQL 用 JSONB（保持原项目行为），SQLite 本地模式自动降级为 JSON。
+JSON = _SAJSON().with_variant(_PGJSONB(), "postgresql")
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -18,7 +24,7 @@ def _uuid() -> str:
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    return utcnow_naive()
 
 
 CST = timezone(timedelta(hours=8))  # 东八区（北京时间）
@@ -56,10 +62,11 @@ class Task(Base):
     # 用户登录凭据绑定列表：[{target, username, password, cookie, authorization, login_url, raw, note}]
     auth_bindings: Mapped[list] = mapped_column(JSON, default=list)
     model_config_json: Mapped[dict] = mapped_column("model_config", JSON, default=dict)
-    fofa_config: Mapped[dict] = mapped_column(JSON, default=dict)       # keys/max_pages/page_size/cursor
-    engine: Mapped[str] = mapped_column(String(20), default="")         # 搜索引擎：fofa/quake/hunter/zoomeye/shodan/censys
+    fofa_config: Mapped[dict] = mapped_column(JSON, default=dict)       # 通用采集/执行配置（含测绘库来源筛选、进度等）
+    engine: Mapped[str] = mapped_column(String(20), default="")         # 兼容字段（Hunter 不再做资产测绘，固定为空）
+    recon_job_id: Mapped[str] = mapped_column(String(32), default="")   # 可选：只挖该测绘任务筛出的资产（空=全部测绘任务）
     concurrency: Mapped[int] = mapped_column(Integer, default=3)
-    deepen_cap: Mapped[int] = mapped_column(Integer, default=2)         # 自动回炉截止次数；人工深挖可继续
+    deepen_cap: Mapped[int] = mapped_column(Integer, default=2)         # 单目标深挖回炉上限（人工+AI+lead）
     auto_killsweep: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)  # 复审通过后是否自动开通杀
     # created / running / paused / stopped / idle
     status: Mapped[str] = mapped_column(String(20), default="created")
@@ -96,8 +103,10 @@ class Target(Base):
     priority_reason: Mapped[str] = mapped_column(String(300), default="")
     # queued / assigned / scanning / done / skipped / dead
     status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
-    verdict: Mapped[str] = mapped_column(String(20), default="")       # found / no_vuln / error
+    verdict: Mapped[str] = mapped_column(String(40), default="")       # found / no_vuln / error / skip_*
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    # 容器重启恢复次数（独立预算，不消耗 retry_count；防止无限崩溃循环）
+    restart_count: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
     # 派发前临时 5xx 与 worker 重试分开计；冷却时间入库，重启不丢。
     prefilter_fail_count: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
     prefilter_retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -130,7 +139,9 @@ class Finding(Base):
     __tablename__ = "findings"
     # 漏洞库去重：全局 dedup_key 唯一（空 key 不约束；superseded 会改写 key 腾位）
     __table_args__ = (
-        Index("ux_findings_dedup_global", "dedup_key", unique=True, sqlite_where=text("dedup_key != ''")),
+        Index("ux_findings_dedup_global", "dedup_key", unique=True,
+          postgresql_where=text("dedup_key != ''"),
+          sqlite_where=text("dedup_key != ''")),
         # 跨 host 查重按归一化类型的别名集合做 IN 预筛，复合索引覆盖 (vuln_type, status)
         # 让 `WHERE vuln_type IN (...) AND status != superseded` 走索引而非全表扫。
         Index("ix_findings_vuln_type_status", "vuln_type", "status"),
@@ -144,7 +155,7 @@ class Finding(Base):
     title: Mapped[str] = mapped_column(String(500))
     severity_claimed: Mapped[str] = mapped_column(String(10))
     target_url: Mapped[str] = mapped_column(String(500))
-    owner: Mapped[str] = mapped_column(String(300), default="")  # 归属单位(学校)+确认依据
+    owner: Mapped[str] = mapped_column(String(500), default="")  # 归属单位(学校)+确认依据
     description: Mapped[str] = mapped_column(Text, default="")
     steps: Mapped[list] = mapped_column(JSON, default=list)
     poc: Mapped[str] = mapped_column(Text, default="")
@@ -156,6 +167,11 @@ class Finding(Base):
     # 报告助手对话历史：[{role:'user'|'assistant', content:'...'}]，按 finding 持久化
     assistant_messages: Mapped[list] = mapped_column(JSON, default=list)
     self_check: Mapped[dict] = mapped_column(JSON, default=dict)
+    # ===== 取证截图关联（模块 B 补丁）=====
+    # worker 挖洞时 evidence_term/browse_page 真跑真截的缓存键（sha1[:16]）列表。
+    # 发布时按 key 直取 _cache/<key>.png 复用，避免「detail 里模型拼写的命令文本
+    # ≠ 当时真跑的命令」导致缓存 miss 而重跑（图文不一致 bug）。
+    evidence_cache_keys: Mapped[list] = mapped_column(JSON, default=list)
     dedup_key: Mapped[str] = mapped_column(String(128), default="", index=True)  # 漏洞级去重
     # 端点池归因：submit 当时实际打出该洞的模型（单端点模式也会记录）
     llm_model: Mapped[str] = mapped_column(String(200), default="")
@@ -177,7 +193,7 @@ class Review(Base):
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
     finding_id: Mapped[str] = mapped_column(ForeignKey("findings.id"), index=True, unique=True)
     task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id"), index=True)
-    verdict: Mapped[str] = mapped_column(String(20))           # accepted / ignored
+    verdict: Mapped[str] = mapped_column(String(40))           # accepted / ignored
     confidence: Mapped[str] = mapped_column(String(20))        # confirmed / likely / uncertain
     severity_final: Mapped[str | None] = mapped_column(String(10), nullable=True)
     score: Mapped[float] = mapped_column(Float, default=0.0)
@@ -300,3 +316,19 @@ class SystemSettings(Base):
     ui: Mapped[dict] = mapped_column(JSON, default=dict)        # 外观：主题色 / 背景图元数据
     proxy: Mapped[dict] = mapped_column(JSON, default=dict)     # 代理池：enabled/proxies[]
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+
+class OwnerCache(Base):
+    """ip138 归属结果的持久化缓存（`app/tools/edu_ip.py` 在线程内同步读写）。
+
+    成功结果 TTL 30 天、失败结果负缓存 10 分钟，避免容器重启后整页 IP 重打网。
+    """
+    __tablename__ = "owner_cache"
+
+    ip: Mapped[str] = mapped_column(String(64), primary_key=True)
+    school: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    school_full: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    proof: Mapped[str | None] = mapped_column(Text, nullable=True)
+    raw: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ok: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    fetched_at: Mapped[float] = mapped_column(Float, nullable=False)

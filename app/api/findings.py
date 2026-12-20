@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -16,6 +17,7 @@ from pydantic import BaseModel
 from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.timeutil import utcnow_naive
 from app.agent_runtime import AGENT_EXECUTOR, agent_semaphore
 from app.agents.deepen import apply_deepen, deepen_cap_for
 from app.agents.write_proof import looks_like_write_op
@@ -29,7 +31,7 @@ from app.tools.executor import ToolExecutor
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    return utcnow_naive()
 
 logger = logging.getLogger("autohunter.api.findings")
 
@@ -95,20 +97,20 @@ def _matches_query(data: dict, q: str | None) -> bool:
     return needle in haystack
 
 
-async def _paginated_finding_list(session, q, search, compact, limit, offset, *, post=None, enrich=True, slim=False):
+async def _paginated_finding_list(session, q, search, compact, limit, offset, *, post=None):
     """统一列表：compact + 分页 + 全文搜索（与 submit_list/archived_list 同款语义）。
 
-    默认（limit=0、compact=False、slim=False）保持向后兼容：返回裸 list、全字段。
-    slim 给列表行：不发正文重字段，也不做 DNS/ip138 归属（edu_ip 0.45s 限流，
-    几十行就能把复审队列拖到十几秒）。详情抽屉再单独拉完整版。
-    思路来自 jacketser：https://github.com/StanleyNull/AutoHunter/pull/95
+    默认（limit=0、compact=False）保持向后兼容：返回裸 list、全字段。量大时可传
+    limit/offset 分页（>0 时返回 {items,has_more,limit,offset}）、compact=1 精简重字段。
+    无 search 走 DB 层分页；有 search 因需跨 JSON 字段全文匹配，先全量取再过滤再切片
+    （保证跨页命中，绝不因 DB offset/limit 漏搜）。post(f,r,d) 可给每行追加字段。
     """
     if limit and not search:
         q = q.offset(offset).limit(limit + 1)
     rows = (await session.execute(q)).all()
 
     def _mk(f, r):
-        d = _finding_dict(f, r, compact=compact, slim=slim)
+        d = _finding_dict(f, r, compact=compact)
         if post:
             post(f, r, d)
         return d
@@ -118,19 +120,17 @@ async def _paginated_finding_list(session, q, search, compact, limit, offset, *,
         out = [d for d in out if _matches_query(d, search)]
         if limit:
             out = out[offset:offset + limit + 1]
-    # 列表不联网查归属。compact/slim/enrich=0 都跳过。
-    skip_enrich = compact or slim or not enrich
     if limit:
         page = out[:limit]
-        if not skip_enrich:
+        if not compact:
             await _enrich_findings_owner(page)
         return {"items": page, "has_more": len(out) > limit, "limit": limit, "offset": offset}
-    if not skip_enrich:
+    if not compact:
         await _enrich_findings_owner(out)
     return out
 
 
-def _finding_dict(f: Finding, r: Review | None, *, compact: bool = False, slim: bool = False) -> dict:
+def _finding_dict(f: Finding, r: Review | None, *, compact: bool = False) -> dict:
     user_edits = r.user_edits or {} if r else {}
     item = {
         "id": f.id,
@@ -152,26 +152,26 @@ def _finding_dict(f: Finding, r: Review | None, *, compact: bool = False, slim: 
             "score": r.score,
             "in_scope": r.in_scope,
             "is_duplicate": r.is_duplicate,
-            # slim 是列表行：正文不要，但「AI 未采纳」要显示 ignore_reasons。
-            "ignore_reasons": [] if (compact and not slim) else (r.ignore_reasons or []),
-            "downgrade_reasons": [] if (compact or slim) else r.downgrade_reasons,
+            "ignore_reasons": [] if compact else r.ignore_reasons,
+            "downgrade_reasons": [] if compact else r.downgrade_reasons,
             "reproduced": r.reproduced,
-            "reviewer_notes": "" if (compact or slim) else r.reviewer_notes,
-            "deepen_directive": "" if (compact or slim) else r.deepen_directive,
+            "reviewer_notes": "" if compact else r.reviewer_notes,
+            "deepen_directive": "" if compact else r.deepen_directive,
             "user_status": r.user_status,
             "user_severity": r.user_severity,
-            "user_notes": "" if (compact or slim) else r.user_notes,
+            "user_notes": "" if compact else r.user_notes,
             "user_edits": (
                 {"title": user_edits["title"]}
-                if (compact or slim) and user_edits.get("title")
-                else ({} if (compact or slim) else user_edits)
+                if compact and user_edits.get("title")
+                else ({} if compact else user_edits)
             ),
             "submitted": r.submitted,
+            "submittedAt": to_cst_iso(r.user_reviewed_at) if r.submitted else "",
             # 最终生效等级：用户调整优先，否则 AI 等级
             "effective_severity": r.user_severity or r.severity_final,
         },
     }
-    if compact or slim:
+    if compact:
         return item
     item.update({
         "description": f.description,
@@ -308,18 +308,14 @@ async def deepen_list(task_id: str, search: Optional[str] = Query(None, alias="q
 
 
 @router.get("/findings/{finding_id}")
-async def get_finding(
-    finding_id: str,
-    enrich: bool = Query(True),
-    session: AsyncSession = Depends(get_session),
-):
+async def get_finding(finding_id: str, session: AsyncSession = Depends(get_session)):
     f = await session.get(Finding, finding_id)
     if not f:
         raise HTTPException(404, "漏洞不存在")
     r = (await session.execute(select(Review).where(Review.finding_id == f.id))).scalar_one_or_none()
     d = _finding_dict(f, r)
-    # enrich=0：先把正文交出去。归属要 DNS + ip138，有 0.45s 限流，抽屉可以后再补。
-    if enrich and (not d.get("owner_proof") or not d.get("edu_school")):
+    # 详情补全归属 + 证明（列表只读缓存；这里允许 DNS + ip138）
+    if not d.get("owner_proof") or not d.get("edu_school"):
         _apply_owner_info(d, await _resolve_edu_school_async(f.target_url))
     return d
 
@@ -327,29 +323,30 @@ async def get_finding(
 @router.get("/tasks/{task_id}/review-queue")
 async def user_review_queue(task_id: str, search: Optional[str] = Query(None, alias="q"),
                             compact: bool = Query(False),
-                            enrich: bool = Query(True),
-                            slim: bool = Query(False),
                             limit: int = Query(0, ge=0, le=500),
                             offset: int = Query(0, ge=0),
                             session: AsyncSession = Depends(get_session)):
-    """用户复审队列：AI accepted 且用户尚未处理（pending）的漏洞。"""
+    """用户复审队列：AI accepted 且用户尚未处理（pending）的漏洞。
+
+    已提交（submitted=true）的一条必须排除：人工标记已上报后它就属于「已提交」队列，
+    再挂在复审队列里会让人重复审/重复交（存量数据里也有 submitted=1 但 user_status
+    仍是 pending 的行，靠这里兜住）。
+    """
     q = select(Finding, Review).join(Review, Review.finding_id == Finding.id).where(
-        Finding.task_id == task_id, Review.verdict == "accepted", Review.user_status == "pending"
+        Finding.task_id == task_id, Review.verdict == "accepted", Review.user_status == "pending",
+        Review.submitted.is_(False),
     ).order_by(Review.score.desc())
-    return await _paginated_finding_list(
-        session, q, search, compact, limit, offset, enrich=enrich, slim=slim,
-    )
+    return await _paginated_finding_list(session, q, search, compact, limit, offset)
 
 
 @router.get("/tasks/{task_id}/submit-list")
 async def submit_list(task_id: str, submitted: Optional[bool] = None,
                       search: Optional[str] = Query(None, alias="q"),
                       compact: bool = False,
-                      slim: bool = False,
                       limit: int = Query(0, ge=0, le=500),
                       offset: int = Query(0, ge=0),
                       session: AsyncSession = Depends(get_session)):
-    """待提交列表：用户复审通过(passed)的漏洞。submitted 过滤是否已提交。"""
+    """未提交列表：用户复审通过(passed)的漏洞。submitted 过滤是否已提交。"""
     q = select(Finding, Review).join(Review, Review.finding_id == Finding.id).where(
         Finding.task_id == task_id, Review.user_status == "passed")
     if submitted is not None:
@@ -358,7 +355,7 @@ async def submit_list(task_id: str, submitted: Optional[bool] = None,
     if limit and not search:
         q = q.offset(offset).limit(limit + 1)
     rows = (await session.execute(q)).all()
-    out = [_finding_dict(f, r, compact=compact, slim=slim) for f, r in rows]
+    out = [_finding_dict(f, r, compact=compact) for f, r in rows]
     if search:
         out = [d for d in out if _matches_query(d, search)]
         if limit:
@@ -376,8 +373,6 @@ async def submit_list(task_id: str, submitted: Optional[bool] = None,
 @router.get("/tasks/{task_id}/rejected")
 async def rejected_list(task_id: str, search: Optional[str] = Query(None, alias="q"),
                         compact: bool = Query(False),
-                        enrich: bool = Query(True),
-                        slim: bool = Query(False),
                         limit: int = Query(0, ge=0, le=500),
                         offset: int = Query(0, ge=0),
                         session: AsyncSession = Depends(get_session)):
@@ -385,14 +380,11 @@ async def rejected_list(task_id: str, search: Optional[str] = Query(None, alias=
     q = select(Finding, Review).join(Review, Review.finding_id == Finding.id).where(
         Finding.task_id == task_id, Review.user_status == "rejected"
     ).order_by(Review.user_reviewed_at.desc().nullslast(), Review.score.desc())
-    return await _paginated_finding_list(
-        session, q, search, compact, limit, offset, enrich=enrich, slim=slim,
-    )
+    return await _paginated_finding_list(session, q, search, compact, limit, offset)
 
 
 @router.get("/tasks/{task_id}/archived")
 async def archived_list(task_id: str, search: Optional[str] = Query(None, alias="q"),
-                        slim: bool = Query(False),
                         limit: int = Query(0, ge=0, le=200),
                         offset: int = Query(0, ge=0),
                         session: AsyncSession = Depends(get_session)):
@@ -405,7 +397,11 @@ async def archived_list(task_id: str, search: Optional[str] = Query(None, alias=
         Finding.task_id == task_id,
         Review.verdict.in_(["ignored", "deepen"]),
         Review.user_status == "pending",   # 用户已处理过的不再摆进来
-        Finding.status != "superseded",    # 正在回炉重挖的 deepen 前身不显示（避免和新一轮重复）
+        # deepen 前身在「回炉还没出结果」期间保留在归档里可回看（否则真洞被误杀打回
+        # 后从所有列表消失，没人能看到它被冤枉）；一旦回炉出了新 finding（旧条目
+        # superseded 且有继承关系的新行）就隐藏，避免和新一轮重复展示。
+        # 判定：superseded 且同 host 存在更新的同 dedup 语义行 → 隐藏，SQL 里不好判，
+        # 交给 python 侧过滤（量小：归档页 ≤200 行）。
     ).order_by(
         # 写/删类置顶（用户最容易在这里漏看真洞），其次 deepen，再是 ignored
         case((or_(
@@ -424,7 +420,7 @@ async def archived_list(task_id: str, search: Optional[str] = Query(None, alias=
     )
 
     def _to_dict(f, r):
-        d = _finding_dict(f, r, slim=slim)
+        d = _finding_dict(f, r)
         # 归档原因：ignored=AI 判非漏洞/误杀；deepen=AI 认可值得深挖、但深挖那轮没打穿（疑似好洞）
         if r.verdict == "ignored":
             d["archive_reason"] = "ignored"
@@ -440,15 +436,36 @@ async def archived_list(task_id: str, search: Optional[str] = Query(None, alias=
                 "写/删 · 深挖未果" if r.verdict == "deepen" else "写/删 · AI 未收"
             )
         d["ignore_reasons"] = r.ignore_reasons or []
-        if not slim:
-            d["deepen_directive"] = r.deepen_directive or ""
+        d["deepen_directive"] = r.deepen_directive or ""
         return d
+
+    async def _superseded_has_successor(finding: Finding) -> bool:
+        """deepen 前身（superseded）是否已有回炉结果：同 target 存在更新的 finding 且
+        该前身被标记 deepen_source。实现走 killsweep/deepen 的继承链字段：finding
+        status=superseded + 同 target 有 created_at 更晚的行即视为已出结果。"""
+        if finding.status != "superseded":
+            return False
+        newer = await session.execute(
+            select(Finding.id).where(
+                Finding.target_id == finding.target_id,
+                Finding.created_at > finding.created_at,
+                Finding.status != "superseded",
+            ).limit(1)
+        )
+        return newer.scalar_one_or_none() is not None
 
     # 有搜索时：DB 层无法覆盖全文匹配（跨报告正文/理由等 JSON 字段），仍需取全量再过滤，
     # 但过滤后仍按 limit/offset 切片，保持分页协议一致。
     if search and search.strip():
         rows = (await session.execute(q)).all()
-        matched = [d for d in (_to_dict(f, r) for f, r in rows) if _matches_query(d, search)]
+        shown = []
+        for f, r in rows:
+            if f.status == "superseded" and await _superseded_has_successor(f):
+                continue   # 回炉已出结果的前身隐藏（避免与新一轮重复）
+            matched_d = _to_dict(f, r)
+            if _matches_query(matched_d, search):
+                shown.append(matched_d)
+        matched = shown
         if not limit:
             return matched
         page = matched[offset:offset + limit]
@@ -457,13 +474,26 @@ async def archived_list(task_id: str, search: Optional[str] = Query(None, alias=
 
     if not limit:
         rows = (await session.execute(q)).all()
-        return [_to_dict(f, r) for f, r in rows]
+        out = []
+        for f, r in rows:
+            if f.status == "superseded" and await _superseded_has_successor(f):
+                continue
+            out.append(_to_dict(f, r))
+        return out
 
-    # DB 层分页：多取 1 条判断是否还有下一页
-    rows = (await session.execute(q.offset(offset).limit(limit + 1))).all()
-    has_more = len(rows) > limit
-    page = [_to_dict(f, r) for f, r in rows[:limit]]
-    return {"items": page, "has_more": has_more, "limit": limit, "offset": offset}
+    # DB 层分页：多取 1 条判断是否还有下一页（superseded 过滤在 python 侧，多取补齐）
+    rows = (await session.execute(q.offset(offset).limit(limit + 6))).all()
+    page_full: list = []
+    consumed = 0
+    for f, r in rows:
+        if f.status == "superseded" and await _superseded_has_successor(f):
+            continue
+        page_full.append(_to_dict(f, r))
+        consumed += 1
+        if consumed >= limit:
+            break
+    has_more = len(rows) > consumed
+    return {"items": page_full, "has_more": has_more, "limit": limit, "offset": offset}
 
 
 @router.post("/results/{finding_id}/restore")
@@ -1393,6 +1423,16 @@ async def user_review(finding_id: str, req: UserReviewRequest,
         r.user_edits = req.user_edits
     if req.submitted is not None:
         r.submitted = req.submitted
+        # 点「已提交」= 这条确定要报，同样该做通杀。
+        # 原来只有「pending → passed」那一次会触发，于是"先通过、后提交"的人永远等不到通杀
+        # （真实案例：d94b4e4c Emby 已 submitted=1，killsweeps 表里 0 条记录）。
+        if req.submitted and not trigger_killsweep and r.verdict == "accepted":
+            _has_ks = (await session.execute(
+                select(Killsweep).where(Killsweep.origin_finding_id == finding_id))).scalars().first()
+            if _has_ks is None and not (tgt and tgt.source == "killsweep"):
+                _task_row = await session.get(Task, task_id) if task_id else None
+                if _task_row is None or getattr(_task_row, "auto_killsweep", True) is not False:
+                    trigger_killsweep = True
     await session.commit()
     killsweep_triggered = False
     if trigger_killsweep:

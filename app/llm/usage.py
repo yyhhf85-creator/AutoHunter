@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from threading import Lock
 from time import time
 from typing import Any
@@ -119,35 +118,27 @@ def persist_dirty_usage() -> None:
 
 
 def _write_runtime_stats(task_id: str, patch: dict[str, Any]) -> None:
+    """把用量合并进 tasks.runtime_stats。
+
+    单条 UPDATE + jsonb `||` 合并，不做「先读后写」——避免每次调用多一个往返，
+    也避免并发写时把别人刚写的字段覆盖回去。
+    """
     try:
-        from app.db.session import DB_PATH
+        from sqlalchemy import text as _sql
+
+        from app.db.sync_engine import sync_engine
     except Exception:
         return
     with _WRITE_LOCK:
         try:
-            con = sqlite3.connect(DB_PATH, timeout=5)
-            try:
-                cols = {r[1] for r in con.execute("PRAGMA table_info(tasks)")}
-                if "runtime_stats" not in cols:
-                    return
-                raw = con.execute(
-                    "SELECT runtime_stats FROM tasks WHERE id = ?", (task_id,)
-                ).fetchone()
-                if not raw:
-                    return
-                current: dict[str, Any] = {}
-                if raw[0]:
-                    try:
-                        current = json.loads(raw[0]) if isinstance(raw[0], str) else dict(raw[0] or {})
-                    except (TypeError, ValueError, json.JSONDecodeError):
-                        current = {}
-                current.update(patch)
-                con.execute(
-                    "UPDATE tasks SET runtime_stats = ? WHERE id = ?",
-                    (json.dumps(current, ensure_ascii=False), task_id),
+            with sync_engine().begin() as conn:
+                conn.execute(
+                    _sql(
+                        "UPDATE tasks SET runtime_stats = "
+                        "COALESCE(runtime_stats, '{}'::jsonb) || CAST(:patch AS jsonb) "
+                        "WHERE id = :tid"
+                    ),
+                    {"patch": json.dumps(patch, ensure_ascii=False), "tid": task_id},
                 )
-                con.commit()
-            finally:
-                con.close()
         except Exception:
             return

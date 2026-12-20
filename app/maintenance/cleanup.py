@@ -56,7 +56,7 @@ async def prune_target_traces(task_id: str, target_id: str) -> int:
                     TaskEvent.task_id == task_id,
                     TaskEvent.agent == "worker",
                     TaskEvent.kind.in_(kinds),
-                    func.json_extract(TaskEvent.payload, "$.target_id") == target_id,
+                    func.jsonb_extract_path_text(TaskEvent.payload, "target_id") == target_id,
                 )
             )
             result = await session.execute(stmt)
@@ -86,7 +86,7 @@ async def count_target_fine_traces(task_id: str, target_id: str) -> int:
                 TaskEvent.task_id == task_id,
                 TaskEvent.agent == "worker",
                 TaskEvent.kind.in_(sorted(TRACE_FINE_KINDS)),
-                func.json_extract(TaskEvent.payload, "$.target_id") == target_id,
+                func.jsonb_extract_path_text(TaskEvent.payload, "target_id") == target_id,
             )
         )
         return int(q.scalar() or 0)

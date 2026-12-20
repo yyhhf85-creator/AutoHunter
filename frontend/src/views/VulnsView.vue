@@ -1,12 +1,12 @@
 <script setup>
-import { computed, onActivated, onMounted, ref, watch } from "vue";
-import { useRouter } from "vue-router";
+import { computed, defineAsyncComponent, onActivated, onMounted, ref, watch } from "vue";
 import { api, canWrite } from "../api.js";
 import { fmtLocalTime } from "../format.js";
+import ReportDrawer from "../components/ReportDrawer.vue";
+
 
 defineOptions({ name: "VulnsView" });
 
-const router = useRouter();
 const stats = ref({ total: 0, submitted: 0, ready: 0, by_severity: {} });
 const rows = ref([]);
 const initialLoading = ref(true);
@@ -36,7 +36,7 @@ function toast(m, ms = 2400) {
 const SUBMIT_TABS = [
   { id: "all", label: "全部" },
   { id: "yes", label: "已提交" },
-  { id: "no", label: "待提交" },
+  { id: "no", label: "未提交" },
 ];
 
 const SEV_META = {
@@ -99,8 +99,11 @@ function sevMeta(s) {
   return SEV_META[(s || "").toLowerCase()] || { label: s || "未定级", hue: "ok" };
 }
 
+// 点卡片看**漏洞详情**（只读 dossier），不再跳到任务看板——
+// 在漏洞库里看已提交洞的人要的是"这份报告长什么样"，不是任务调度页。
+const drawerId = ref("");
 function openVuln(row) {
-  router.push(`/task/${row.task_id}`);
+  drawerId.value = row.id;
 }
 
 // ===== 置顶交互 =====
@@ -164,6 +167,7 @@ async function batchTop(isTop) {
   }
 }
 
+
 watch([submitted, severity], reload);
 watch(searchDraft, (v) => {
   clearTimeout(searchTimer);
@@ -187,7 +191,7 @@ onActivated(() => {
     <header class="page-head split">
       <div>
         <h2>全局漏洞库 <span class="intel-chip">VULN</span></h2>
-        <p class="page-sub">跨任务汇总通过人工审核的漏洞——含已提交 SRC 与待提交两类，用于统一归档与复盘。</p>
+        <p class="page-sub">跨任务汇总通过人工审核的漏洞——含已提交 SRC 与未提交两类，用于统一归档与复盘。</p>
       </div>
       <router-link class="head-action" to="/">返回任务</router-link>
     </header>
@@ -196,17 +200,17 @@ onActivated(() => {
       <div class="dash-card hero">
         <span class="dash-k">过审漏洞</span>
         <b class="dash-v">{{ stats.total }}</b>
-        <span class="dash-sub">已提交 {{ stats.submitted }} · 待提交 {{ stats.ready }}</span>
+        <span class="dash-sub">已上报 {{ stats.submitted }} · 待上报 {{ stats.ready }}</span>
       </div>
       <div class="dash-card ok">
         <span class="dash-icon">✓</span>
         <b class="dash-v">{{ stats.submitted }}</b>
-        <span class="dash-k">已提交</span>
+        <span class="dash-k">已提交（含编号）</span>
       </div>
       <div class="dash-card warn">
         <span class="dash-icon">◷</span>
         <b class="dash-v">{{ stats.ready }}</b>
-        <span class="dash-k">待提交</span>
+        <span class="dash-k">未提交</span>
       </div>
       <div class="dash-card info">
         <span class="dash-icon">∑</span>
@@ -288,9 +292,6 @@ onActivated(() => {
           </div>
         </div>
         <div class="ir-side">
-          <span class="ir-conf" :class="row.submitted ? 'verified' : 'likely'">
-            {{ row.submitted ? "✓ 已提交" : "◷ 待提交" }}
-          </span>
           <span class="ir-hit" v-if="row.confidence">{{ row.confidence }}</span>
           <time>{{ fmtLocalTime(row.user_reviewed_at || row.created_at) }}</time>
         </div>
@@ -309,6 +310,9 @@ onActivated(() => {
       <span>第 {{ page + 1 }} 页 · {{ page * pageSize + 1 }}-{{ page * pageSize + rows.length }} / {{ total }}</span>
       <button type="button" @click="nextPage" :disabled="!hasMore || refreshing">下一页</button>
     </div>
+
+    <!-- 漏洞详情抽屉（只读 dossier；点卡片即看，不再跳任务页） -->
+    <ReportDrawer :finding-id="drawerId" mode="view" @close="drawerId = ''" @toast="toast" />
 
     <div v-if="toastMsg" class="toast">{{ toastMsg }}</div>
   </section>

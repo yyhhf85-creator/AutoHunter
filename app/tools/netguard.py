@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import os
 import re
 import socket
 from urllib.parse import urlparse
@@ -29,6 +30,18 @@ _METADATA_HOSTS = {
     "metadata.google.internal",
     "metadata.tencentyun.com",
 }
+# Docker 标准宿主网关域名：解析固定指向宿主（192.168.65.254 等），
+# 用户在容器里配置的自建 LLM 中转（host.docker.internal:8326 等）走这里。
+# 它不是"被篡改指向内网"的攻击面——base_url 写着它就说明管理员自己配的。
+# 元数据地址仍在 _METADATA_HOSTS 优先拦截，不可通过本集合绕过。
+_ADMIN_GATEWAY_HOSTS = {
+    "host.docker.internal",
+    "gateway.docker.internal",
+}
+# env 显式放行的额外主机（SSRF_ALLOW_HOSTS="fofa-proxy.corp.local,10.0.0.2"）
+def _env_allow_hosts() -> set[str]:
+    raw = os.environ.get("SSRF_ALLOW_HOSTS", "")
+    return {h.strip().lower() for h in raw.replace(";", ",").split(",") if h.strip()}
 
 
 class SsrfBlocked(ValueError):
@@ -44,6 +57,26 @@ def _ip_is_forbidden(ip: ipaddress._BaseAddress) -> bool:
         or ip.is_reserved
         or ip.is_unspecified
     )
+
+
+# IPv6 特殊用途里**不可路由**的段：命中说明对方 DNS 多配了一条"黑洞"记录，
+# 真实流量走的是同一主机的 IPv4。跳过它们不放松安全（这些段物理上打不到内网），
+# 否则像 api.inferaiapi.com 这种「公网 A + 2001:2::/48 AAAA」的合法中转站
+# 会被整体拦死（实测 is_private=True，Python 把它归进私有集合）。
+_UNROUTABLE_V6 = (
+    ipaddress.ip_network("2001:2::/48"),    # Benchmarking（RFC 5180）
+    ipaddress.ip_network("2001:db8::/32"),  # Documentation（RFC 3849）
+    ipaddress.ip_network("100::/64"),       # Discard-Only（RFC 6666）
+    ipaddress.ip_network("2001:10::/28"),   # ORCHID（RFC 4843）
+    ipaddress.ip_network("2001:20::/28"),   # ORCHIDv2（RFC 7343）
+)
+
+
+def _ip_is_unroutable_special(ip: ipaddress._BaseAddress) -> bool:
+    """是否是「存在但不可路由」的 IPv6 特殊段（不构成 SSRF 目标，可直接忽略）。"""
+    if getattr(ip, "version", 4) != 6:
+        return False
+    return any(ip in net for net in _UNROUTABLE_V6)
 
 
 def assert_safe_outbound_url(url: str, *, allow_extra_hosts: set[str] | None = None) -> str:
@@ -69,6 +102,7 @@ def assert_safe_outbound_url(url: str, *, allow_extra_hosts: set[str] | None = N
         raise SsrfBlocked("URL 缺少主机名")
 
     extra = {h.strip().lower() for h in (allow_extra_hosts or set()) if h}
+    extra |= _ADMIN_GATEWAY_HOSTS | _env_allow_hosts()
     if host in extra:
         return raw
 
@@ -76,6 +110,10 @@ def assert_safe_outbound_url(url: str, *, allow_extra_hosts: set[str] | None = N
         raise SsrfBlocked("目标为云元数据地址，已拦截")
 
     # 逐个解析出的 IP 校验（含 IPv6、DNS 到内网的情形）。
+    # 规则：
+    #   · 不可路由的 IPv6 特殊段 → 跳过（对方 DNS 的黑洞记录，不是 SSRF 目标）
+    #   · 私有/回环/链路本地/组播 → 记录为危险，任一存在即拦（保持原有红线）
+    #   · 至少要有一个可用地址，否则等于连不上，也拦
     from app.urlnorm import safe_port
     port = safe_port(parsed) or (443 if scheme == "https" else 80)
     try:
@@ -83,6 +121,9 @@ def assert_safe_outbound_url(url: str, *, allow_extra_hosts: set[str] | None = N
     except OSError as exc:
         raise SsrfBlocked(f"主机解析失败: {host}") from exc
 
+    dangerous: list[str] = []
+    unroutable: list[str] = []
+    usable = 0
     for info in infos:
         sockaddr = info[4]
         ip_str = sockaddr[0]
@@ -90,8 +131,18 @@ def assert_safe_outbound_url(url: str, *, allow_extra_hosts: set[str] | None = N
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
             raise SsrfBlocked(f"无效 IP: {ip_str}")
+        if _ip_is_unroutable_special(ip):
+            unroutable.append(ip_str)
+            continue
         if _ip_is_forbidden(ip):
-            raise SsrfBlocked(f"目标解析到私有/保留地址({ip_str})，已拦截")
+            dangerous.append(ip_str)
+            continue
+        usable += 1
+    if dangerous:
+        raise SsrfBlocked(f"目标解析到私有/保留地址({dangerous[0]})，已拦截")
+    if usable == 0:
+        raise SsrfBlocked(
+            "目标只解析到不可路由地址(%s)，已拦截" % (unroutable[0] if unroutable else "无可用记录"))
     return raw
 
 

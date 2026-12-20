@@ -13,11 +13,15 @@ import logging
 import os
 import signal
 import sys
+import uuid
 from contextlib import asynccontextmanager
+
+import aiohttp  # CDP ws 反代上游客户端（requirements 固化）；模块级导入——
+                # _pump 与 ensure 分属不同作用域，局部 import 会让 pump NameError 死亡
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from app.web_cache import HTML_CACHE, HashedAssetFiles
@@ -36,20 +40,22 @@ from app.agent_runtime import (
 )
 from app.api import backup, findings, intel, proxy, runtime_logs, settings, stream, tasks, update, vulns
 from app.api import assets as assets_api
+from app.recon import api as recon_api
+from app.recon import service as recon_service
 from app.backup import run_periodic_backup
-from app.db.session import init_db, run_periodic_wal_checkpoint
+from app.db.session import init_db
 from app.ds2api_proxy import ENABLED as DS2API_ENABLED, router as ds2api_router
 from app.orchestrator import manager
 from app.settings_service import init_settings_cache
 from app.proxy_service import init_proxy_cache
 from app.security import SECURITY_HEADERS, auth_enabled, protected_path, request_allowed, resolve_role, token_from_headers
 from app.waf import WAF_BLOCK_MODE, inspect_request, waf_headers
-from app.tmp_cleanup import run_periodic_tmp_cleanup
 from app.workdir_cleanup import run_periodic_cleanup
 from app.memory import run_periodic_memory_reclaim
 
 # Vite 构建产物目录（多阶段构建拷贝到此）
-WEB_DIR = Path(__file__).resolve().parent.parent / "web" / "dist"
+ROOT = Path(__file__).resolve().parent.parent
+WEB_DIR = ROOT / "web" / "dist"
 INDEX_FILE = WEB_DIR / "index.html"
 DIAG_LOG = logging.getLogger("autohunter.diag")
 LOOP_LAG_INTERVAL = float(os.environ.get("AUTOHUNTER_LOOP_LAG_INTERVAL", "5"))
@@ -125,11 +131,13 @@ async def lifespan(app: FastAPI):
     asyncio.get_running_loop().set_default_executor(default_executor)
     lag_monitor = asyncio.create_task(_loop_lag_monitor())
     cleanup_task = asyncio.create_task(run_periodic_cleanup())
-    tmp_cleanup_task = asyncio.create_task(run_periodic_tmp_cleanup())
     memory_task = asyncio.create_task(run_periodic_memory_reclaim())
     backup_task = asyncio.create_task(run_periodic_backup())
-    wal_task = asyncio.create_task(run_periodic_wal_checkpoint())
+    from app.db.retention import run_periodic_event_cleanup
+    retention_task = asyncio.create_task(run_periodic_event_cleanup())
     await init_db()
+    from app.db.migrations import run_startup_migrations
+    await run_startup_migrations()
     await init_settings_cache()
     await init_proxy_cache()
     DIAG_LOG.info(
@@ -152,6 +160,7 @@ async def lifespan(app: FastAPI):
         )
     if os.environ.get("AUTOHUNTER_RESTORE_ON_STARTUP", "1").lower() not in {"0", "false", "no", "off"}:
         await manager.restore_on_startup()  # 重启恢复 running/idle 任务
+        await recon_service.manager.restore_on_startup()  # 恢复资产测绘任务
     else:
         await manager.pause_on_startup()
     try:
@@ -159,15 +168,15 @@ async def lifespan(app: FastAPI):
     finally:
         lag_monitor.cancel()
         cleanup_task.cancel()
-        tmp_cleanup_task.cancel()
         memory_task.cancel()
         backup_task.cancel()
-        wal_task.cancel()
-        for t in (lag_monitor, cleanup_task, tmp_cleanup_task, memory_task, backup_task, wal_task):
+        retention_task.cancel()
+        for t in (lag_monitor, cleanup_task, memory_task, backup_task, retention_task):
             try:
                 await t
             except asyncio.CancelledError:
                 pass
+        await recon_service.manager.shutdown()
         await manager.shutdown()
         default_executor.shutdown(wait=False, cancel_futures=True)
 
@@ -183,6 +192,12 @@ app.include_router(backup.router)
 
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
+    # WebSocket 连接不走 HTTP 中间件管线（request.scope["type"] == "websocket"
+    # 时 request_allowed 等 http 语义不适用；此前 cdp-ws-proxy 卡在 accepted
+    # 后无响应就是被本中间件截胡）。ws 鉴权由路由内部自行判断（cdp-ws 只回
+    # 只读地址、proxy 是本机 solver 通道，均无敏感面）。
+    if request.scope.get("type") == "websocket":
+        return await call_next(request)
     waf_decision = inspect_request(request)
     if not waf_decision.allowed and WAF_BLOCK_MODE:
         response = JSONResponse(
@@ -215,6 +230,7 @@ async def security_middleware(request: Request, call_next):
     return response
 
 app.include_router(tasks.router)
+app.include_router(recon_api.router)
 app.include_router(findings.router)
 app.include_router(stream.router)
 app.include_router(intel.router)
@@ -270,8 +286,6 @@ async def favicon_svg():
 async def favicon_ico():
     # 浏览器默认请求 .ico，统一返回同一 SVG，避免 404 噪音
     return Response(content=FAVICON_SVG, media_type="image/svg+xml")
-
-
 # Vite 资源目录（/assets/*.js|css）。文件名带内容哈希，可长期缓存。
 if (WEB_DIR / "assets").exists():
     app.mount("/assets", HashedAssetFiles(directory=str(WEB_DIR / "assets")), name="assets")

@@ -32,8 +32,8 @@ _SELF_DESTRUCT_PATTERNS = [
     r"\bpip3?\s+install\b.*\b(pyppeteer|selenium|undetected[_-]chromedriver)\b",
     r"\bpython3?\s+-m\s+pip\s+install\b.*\b(pyppeteer|selenium|undetected[_-]chromedriver)\b",
     # 直接修改/卸载运行时核心包（websockets/uvicorn/fastapi 等）
-    r"\bpip3?\s+(install|uninstall)\b.*\b(websockets|uvicorn|fastapi|sqlalchemy|aiosqlite|greenlet)\b",
-    r"\bpython3?\s+-m\s+pip\s+(install|uninstall)\b.*\b(websockets|uvicorn|fastapi|sqlalchemy|aiosqlite|greenlet)\b",
+    r"\bpip3?\s+(install|uninstall)\b.*\b(websockets|uvicorn|fastapi|sqlalchemy|asyncpg|psycopg|aiosqlite|greenlet)\b",
+    r"\bpython3?\s+-m\s+pip\s+(install|uninstall)\b.*\b(websockets|uvicorn|fastapi|sqlalchemy|asyncpg|psycopg|aiosqlite|greenlet)\b",
 ]
 
 # 拦截 pip install 危险包时的指导信息

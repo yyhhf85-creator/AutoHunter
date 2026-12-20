@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.http_defaults import BROWSER_HEADERS
+from app.http_defaults import BROWSER_HEADERS, lenient_ssl_context
 
 # ------------------------------------------------------------------------------
 # 关键词权重表（正向加权 / 负向降权；通用、可自行增删）
@@ -31,11 +31,11 @@ _POSITIVE = [
 ]
 
 _NEGATIVE = [
-    {"name": "auth_gateway", "weight": -4, "keywords": ["统一身份认证", "统一认证", "认证平台", "CAS", "SSO", "authserver", "登录中心"]},
-    {"name": "pure_frontend", "weight": -4, "keywords": ["官网", "新闻网", "门户", "首页", "宣传", "概况", "简介"]},
+    {"name": "auth_gateway", "weight": -1.5, "keywords": ["统一身份认证", "统一认证", "认证平台", "CAS", "SSO", "authserver", "登录中心"]},
+    {"name": "pure_frontend", "weight": -1, "keywords": ["官网", "新闻网", "门户", "首页", "宣传", "概况", "简介"]},
     {"name": "sensitive_gov", "weight": -3, "keywords": ["党员", "党建", "党委", "纪检", "组织部", "统战", "信访"]},
-    {"name": "data_display", "weight": -2, "keywords": ["数据平台", "数据中心", "大数据", "统计平台", "数据可视化大屏"]},
-    {"name": "public_generic_service", "weight": -3, "keywords": ["grafana", "kibana", "redis", "zabbix", "prometheus", "jenkins", "phpmyadmin"]},
+    {"name": "data_display", "weight": -1, "keywords": ["数据平台", "数据中心", "大数据", "统计平台", "数据可视化大屏"]},
+    {"name": "public_generic_service", "weight": 0, "keywords": ["grafana", "kibana", "redis", "zabbix", "prometheus", "jenkins", "phpmyadmin"]},
     {"name": "known_opensource", "weight": -1, "keywords": ["wordpress", "wp-content", "discuz", "dedecms", "phpcms"]},
 ]
 
@@ -50,9 +50,9 @@ _ENTERPRISE_POSITIVE = [
 ]
 
 _ENTERPRISE_NEGATIVE = [
-    {"name": "pure_marketing_site", "weight": -3, "keywords": ["官网", "新闻", "品牌介绍", "企业文化", "招聘", "联系我们"]},
-    {"name": "static_assets", "weight": -3, "keywords": ["cdn", "static", "assets", "image", "font", "jsdelivr"]},
-    {"name": "public_generic_service", "weight": -1, "keywords": ["redis", "zabbix", "phpmyadmin", "elasticsearch head"]},
+    {"name": "pure_marketing_site", "weight": -2, "keywords": ["官网", "新闻", "品牌介绍", "企业文化", "招聘", "联系我们"]},
+    {"name": "static_assets", "weight": -2, "keywords": ["cdn", "static", "assets", "image", "font", "jsdelivr"]},
+    {"name": "public_generic_service", "weight": 0, "keywords": ["redis", "zabbix", "phpmyadmin", "elasticsearch head"]},
     {"name": "known_opensource", "weight": -1, "keywords": ["wordpress", "wp-content", "discuz", "dedecms", "phpcms"]},
 ]
 
@@ -95,7 +95,7 @@ def _probe_endpoints(base_url: str, timeout: float) -> list[str]:
     root = f"{p.scheme}://{p.netloc}"
     found: list[str] = []
     try:
-        with httpx.Client(timeout=timeout, verify=False, follow_redirects=True, headers=_UA) as c:
+        with httpx.Client(timeout=timeout, verify=lenient_ssl_context(), follow_redirects=True, headers=_UA) as c:
             for path, sigs in _HIGH_VALUE_ENDPOINTS:
                 try:
                     r = c.get(root + path)
@@ -142,6 +142,8 @@ def score_target(url: str, title: str = "", server: str = "",
             score += rule["weight"]
             reasons.append(f"+{rule['weight']} {rule['name']}")
     for rule in negative_rules:
+        if rule["weight"] == 0:
+            continue
         if _match_rule(rule, combined_text, server, port):
             score += rule["weight"]
             reasons.append(f"{rule['weight']} {rule['name']}")

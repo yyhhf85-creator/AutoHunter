@@ -1,5 +1,6 @@
 # ===== 阶段 1：构建 Vue 前端 =====
-FROM node:20-slim AS frontend
+# 国内网络直连 docker.io 常被拒：优先走 daocloud 镜像源（本地已有同源 python:3.12-alpine 成功先例）
+FROM docker.m.daocloud.io/library/node:20-slim AS frontend
 WORKDIR /fe
 COPY frontend/package.json ./
 RUN npm install
@@ -21,6 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-pip \
         jq dnsutils iputils-ping netcat-openbsd \
         whatweb nodejs \
+        postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
 # sqlmap：官方 PyPI 月度版。构建不依赖 git clone GitHub（国内常超时/失败），
@@ -68,17 +70,19 @@ RUN set -eux; \
       '  esac' \
       'done' \
       'exec /usr/local/bin/httpx.bin -H "User-Agent: $UA" "$@"' \
-      > /usr/local/bin/httpx; \
-    chmod +x /usr/local/bin/httpx; \
+      > /usr/local/bin/httpx-pd; \
+    chmod +x /usr/local/bin/httpx-pd; \
     rm -f /tmp/*.zip; \
     apt-get purge -y unzip; rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# httpx[cli] 必须装：python 版 httpx 命令与上面的 PD 二进制同名，requirements 只装库不装 CLI，
+# 不装则 run_shell 里的 httpx 报 "could not run because required dependencies were not installed"。
+RUN pip install --no-cache-dir -r requirements.txt "httpx[cli]"
 
-# 更新 nuclei 模板（失败不阻断构建）
-RUN nuclei -update-templates -silent || true
+# nuclei 模板：容器内直连 GitHub 常超时，模板改为持久卷 /app/data/nuclei-templates，
+# 由 scripts/sync-nuclei-templates.sh 在启动时加载（见 run-with-watchdog.sh）。
 
 COPY . .
 # Windows 检出/解压可能带 CRLF；入口脚本带 \r 时容器会报 no such file or directory。

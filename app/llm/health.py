@@ -1,6 +1,8 @@
 """LLM 端点运行时健康状态：失败计数、冷却与 half-open 探测。"""
 from __future__ import annotations
 
+from app.timeutil import utcnow_naive
+
 from datetime import datetime, timedelta, timezone
 import hashlib
 import math
@@ -49,7 +51,7 @@ def provider_ref(
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    return utcnow_naive()
 
 
 def _iso(value: datetime) -> str:

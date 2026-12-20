@@ -1,7 +1,7 @@
 """全局漏洞库 API：跨任务聚合「人工审核通过」的漏洞。
 
 收录范围（用户复审通过 user_status == "passed"）：
-- 已提交 SRC：Review.submitted == True
+- 已上报：Review.submitted == True
 - 未提交但过审：Review.submitted == False（即待提交）
 排除 Finding.status == "superseded"（深挖让位项，不算正式漏洞）。
 
@@ -67,6 +67,10 @@ def _vuln_dict(f: Finding, r: Review, task_name: str = "") -> dict:
         "score": r.score,
         "effective_severity": r.user_severity or r.severity_final,
         "submitted": r.submitted,
+        # 提交回执（编号/时间）：sidecar JSON，只有已提交才有
+        **(
+            {"submittedAt": to_cst_iso(r.user_reviewed_at) if r.submitted else ""}
+        ),
         "is_top": bool(getattr(f, "is_top", False)),
         "user_reviewed_at": to_cst_iso(r.user_reviewed_at),
     }

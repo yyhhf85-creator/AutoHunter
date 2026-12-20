@@ -19,7 +19,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from app.http_defaults import BROWSER_HEADERS
+from app.http_defaults import BROWSER_HEADERS, lenient_ssl_context
 
 
 @dataclass(frozen=True)
@@ -300,7 +300,7 @@ def analyze_site_surface(
         return max(0.25, min(timeout, deadline - time.monotonic()))
 
     try:
-        with httpx.Client(timeout=timeout, verify=False, follow_redirects=True, headers=BROWSER_HEADERS) as client:
+        with httpx.Client(timeout=timeout, verify=lenient_ssl_context(), follow_redirects=True, headers=BROWSER_HEADERS) as client:
             resp = client.get(base, timeout=request_timeout())
             body = (resp.text or "")[:_MAX_BODY_BYTES]
             profile.final_url = str(resp.url)

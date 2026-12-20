@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.timeutil import utcnow_naive
 from app.agents.intel_curator import assess_intel
 from app.db.models import Intel
 
@@ -67,7 +68,7 @@ _MAX_FIELD = 300
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    return utcnow_naive()
 
 
 def _clip(s, n: int = _MAX_FIELD) -> str:

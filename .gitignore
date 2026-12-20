@@ -19,3 +19,17 @@ node_modules/
 *.db-wal
 *.db-shm
 *.db-journal
+
+# 环境变量备份（含 LLM API Key，绝不入库）
+.env.bak*
+.env.backup*
+*.env.bak
+
+# 发布打包产物（镜像 tar / zip，几百 MB）
+release/
+
+# 发布打包产物
+release/
+_data_tmp/
+_work_tmp/
+

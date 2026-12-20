@@ -5,18 +5,22 @@
 """
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from app.db.models import Finding, Target
 
-DEEPEN_CAP_DEFAULT = 2  # 自动回炉的默认截止次数；人工深挖可继续
+DEEPEN_CAP_DEFAULT = int(os.environ.get("DEEPEN_CAP_DEFAULT", "1") or 1)  # 单 target 被打回深挖的默认次数（人工 + AI + worker deepen_lead 合计）
+# 默认从 2 降到 1：实测任务 5f41922c 里 346 个用满 2 次回炉的目标，
+# 第 2 次回炉后新增 finding = 0 个（全部 10 个回炉产出都落在第 1 次）。
+# 第二次基本是纯烧 token，所以默认只给一次；确实需要深挖两次的任务在任务配置里显式调高。
 DEEPEN_CAP_MAX = 10
 DEEPEN_CAP = DEEPEN_CAP_DEFAULT  # 兼容旧引用
 
 
 def clamp_deepen_cap(value: object, default: int = DEEPEN_CAP_DEFAULT) -> int:
-    """任务/设置里的深挖次数：0=关闭自动回炉，人工深挖不受此限制。"""
+    """任务/设置里的深挖次数：0=关闭自动/人工深挖回炉，最大 10。"""
     try:
         n = int(value) if value is not None else default
     except (TypeError, ValueError):
@@ -36,14 +40,13 @@ def apply_deepen(session, finding: Finding, tgt: Target | None, directive: str,
 
     session: 调用方持有的 session（同步操作 ORM 对象属性，由调用方 commit）。
     source: 'ai' / 'user'，用于 priority_reason 标注来源。
-    cap: 该任务的自动深挖上限；人工发起的深挖不受此限制。
+    cap: 该任务的深挖上限；缺省用默认值 2。
     """
     limit = clamp_deepen_cap(cap)
     directive = (directive or "").strip()
-    cap_reached = source != "user" and tgt is not None and tgt.deepen_count >= limit
-    if not tgt or not directive or cap_reached:
+    if not tgt or not directive or tgt.deepen_count >= limit:
         finding.status = "reviewed"
-        if cap_reached:
+        if tgt and tgt.deepen_count >= limit:
             why = f"深挖次数已达上限({limit})"
         elif not directive:
             why = "未给深挖指令"
@@ -61,6 +64,18 @@ def apply_deepen(session, finding: Finding, tgt: Target | None, directive: str,
         "original_summary": (finding.description or "")[:1000],
         "from_finding_id": finding.id,
         "source": source,
+        # C（2026-11-10）：把上一条 finding 已留的证据一并带进回炉上下文，
+        # 否则 worker 从零重挖、把好证据丢掉（6506f363 → f2db745c 实证越挖越差）。
+        "carry_over": {
+            "poc": (finding.poc or "")[:1200],
+            "raw_request": (finding.raw_request or "")[:1500],
+            "raw_response": (finding.raw_response or "")[:1500],
+            "evidence_sample": (
+                str((finding.evidence or {}).get("extracted_data_sample") or "")[:1200]
+                if isinstance(getattr(finding, "evidence", None), dict) else ""
+            ),
+            "cache_keys": list(getattr(finding, "evidence_cache_keys", None) or [])[:20],
+        },
     }
     tgt.deepen_count += 1
     tgt.status = "queued"

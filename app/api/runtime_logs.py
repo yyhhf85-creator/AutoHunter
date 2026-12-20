@@ -72,9 +72,9 @@ def _event_to_dict(ev: TaskEvent, task: Task | None = None) -> dict:
 def _anomaly_filter():
     return or_(
         TaskEvent.level.in_(["warn", "error"]),
-        TaskEvent.kind.like("%error%"),
-        TaskEvent.kind.like("%deferred%"),
-        *(TaskEvent.message.like(p) for p in _ANOMALY_PATTERNS),
+        TaskEvent.kind.ilike("%error%"),
+        TaskEvent.kind.ilike("%deferred%"),
+        *(TaskEvent.message.ilike(p) for p in _ANOMALY_PATTERNS),
     )
 
 
@@ -120,11 +120,11 @@ async def list_runtime_logs(
     if q:
         needle = f"%{q.strip()}%"
         conds.append(or_(
-            TaskEvent.message.like(needle),
-            TaskEvent.kind.like(needle),
-            TaskEvent.agent.like(needle),
-            Task.name.like(needle),
-            TaskEvent.task_id.like(needle),
+            TaskEvent.message.ilike(needle),
+            TaskEvent.kind.ilike(needle),
+            TaskEvent.agent.ilike(needle),
+            Task.name.ilike(needle),
+            TaskEvent.task_id.ilike(needle),
         ))
 
     total = (await session.execute(

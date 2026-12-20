@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -102,7 +103,23 @@ class Worker:
         # JS 审计工具 schema 体积较大，默认只在目标/情报/响应出现 JS 信号后开放。
         self._js_tool_enabled = self._initial_js_tool_enabled()
         self._js_signal_seen = self._js_tool_enabled
+        # 取证旁证缓存键：http_request / run_shell 真跑一次记一个，
+        # submit_finding 时写进 finding.evidence_cache_keys，供 reviewer 复现会话取用。
+        self._repro_cache_keys: list[str] = []
+        # B（2026-11-10）：本轮"真跑通"的入口清单（2xx/3xx + 有响应体）。
+        # 交棒深挖（finish + deepen_lead）必须对得上其中一条，否则不许吊着系统再烧一轮。
+        self._verified_entries: list[dict[str, Any]] = []
+        # 交棒被拒过一次就置位：第二次仍坚持则放行（用户裁决：worker 抗拒就给），
+        # 但不写进提示词，避免模型学会"故意被拒再坚持"的套路。
+        self._deepen_refused_once = False
+        # 交棒申请已提交几次：审核最多拦 2 次，第 3 次起无条件放行（用户裁决）
+        self._deepen_attempts = 0
+        # 本轮试过的所有请求（含 403/404/失败）：审核裁决时要看"哪些方向已经试过、返回什么"
+        self._probe_log: list[dict[str, Any]] = []
         self._tool_counts: dict[str, int] = {}
+        # 「完全相同的一次调用」计数：同工具 + 同参数。用于识别空转
+        # （模型反复跑同一条命令/同一个 URL，结果必然一样，纯烧轮次）。
+        self._call_repeats: dict[str, int] = {}
         self._http_urls: list[str] = []
         self._last_js_analysis_round = 0
         self._post_js_validation_count = 0
@@ -354,6 +371,7 @@ class Worker:
                 tools += SESSION_TOOL_SCHEMAS
                 if self._js_tool_enabled:
                     tools += JS_ANALYZER_TOOL_SCHEMAS
+                # 读图能力（可选）：设置开了才下发 schema，否则零常驻成本
                 send_messages = compact_messages(messages, rounds)
                 # 每轮注入当前状态块（会话态 + 工作笔记）——临时消息，不存入 messages 历史，
                 # 避免累积膨胀；每轮新鲜生成，始终反映最新的 cookie/token/notes。
@@ -505,15 +523,34 @@ class Worker:
                     )
                     self._emit("tool_arg_error", round=rounds, tool=name, error=str(e))
                 else:
+                    # 空转护栏：同工具 + 同参数第 3 次起不再执行，直接告诉模型"结果不会变"。
+                    # 单看轮次上限拦不住这种「原地重复」，只能靠调用指纹。
                     try:
-                        result = self._dispatch(name, args, rounds)
-                    except Exception as e:
+                        _sig = name + "|" + json.dumps(args, ensure_ascii=False, sort_keys=True)
+                    except Exception:  # noqa: BLE001 - 参数不可序列化时退化成只看工具名
+                        _sig = name
+                    self._call_repeats[_sig] = self._call_repeats.get(_sig, 0) + 1
+                    _repeats = self._call_repeats[_sig]
+                    if _repeats >= 3:
+                        self._emit("tool_repeat_blocked", round=rounds, tool=name, repeats=_repeats)
                         result = {
                             "ok": False,
-                            "error": f"工具执行异常: {type(e).__name__}: {e}",
-                            "guidance": "不要重复触发同一异常。请换成最小可验证请求；若无明确路径就 finish(no_vuln)。",
+                            "kind": "arg_error",
+                            "error": "同一次调用（同工具 + 同参数）已执行 %d 次，再说一遍：结果不会变。"
+                                     % _repeats,
+                            "guidance": "改参数/改思路，或收尾：finish(verdict=no_vuln, deepen_lead=把当前立足点和下一步写清)。"
+                                        "重复跑同一个请求只会烧轮次。",
                         }
-                        self._emit("tool_exception", round=rounds, tool=name, error=str(e))
+                    else:
+                        try:
+                            result = self._dispatch(name, args, rounds)
+                        except Exception as e:
+                            result = {
+                                "ok": False,
+                                "error": f"工具执行异常: {type(e).__name__}: {e}",
+                                "guidance": "不要重复触发同一异常。请换成最小可验证请求；若无明确路径就 finish(no_vuln)。",
+                            }
+                            self._emit("tool_exception", round=rounds, tool=name, error=str(e))
                 # 工具失败时注入针对性恢复提示，帮模型在同流里快速纠偏而非从头推理。
                 hint = self._recovery_hint(name, result)
                 if hint:
@@ -612,6 +649,33 @@ class Worker:
                     )
                 messages.append({"role": "user", "content": nudge})
 
+            # 软阈值宽限结束仍无实锤且模型不主动收尾 → 强制收敛，避免 70~80 轮空转
+            grace = int(getattr(worker_config, "soft_grace_rounds", 8) or 0)
+            if (
+                self._finished is None
+                and not self.findings
+                and soft_rounds > 0
+                and grace > 0
+                and rounds >= soft_rounds + grace
+            ):
+                reason = (
+                    f"已 {rounds} 轮（软阈值 {soft_rounds} + 宽限 {grace} 轮）未取得可验证实锤，"
+                    f"系统强制收敛收尾（no_vuln）；剩余线索可在后续人工复核/深挖中继续验证"
+                )
+                self._finished = {
+                    "verdict": "no_vuln",
+                    "summary": reason,
+                    "failure_kind": "soft_grace_exhausted",
+                }
+                self._emit(
+                    "worker_forced_finish",
+                    round=rounds,
+                    soft_rounds=soft_rounds,
+                    grace_rounds=grace,
+                    verdict="no_vuln",
+                )
+                break
+
         verdict = Verdict(self._finished["verdict"]) if self._finished else Verdict.error
         if self.findings and verdict == Verdict.no_vuln:
             verdict = Verdict.found  # 有漏洞却说 no_vuln，以实际为准
@@ -646,6 +710,9 @@ class Worker:
             max_rounds = min(max_rounds, 30)
         elif intensity == "quick":
             soft_rounds = min(soft_rounds, 18)
+            quick_cap = int(getattr(worker_config, "quick_max_rounds", 30) or 30)
+            if quick_cap > 0:
+                max_rounds = min(max_rounds, max(soft_rounds + 2, quick_cap))
         return max(1, max_rounds), max(1, min(soft_rounds, max_rounds))
 
     def _cancelled_result(self, rounds: int) -> WorkerResult:
@@ -788,6 +855,25 @@ class Worker:
         ]
         if summary:
             parts.append(f"原始线索摘要：{summary[:800]}")
+        # C（2026-11-10）：把上一轮已留的证据带过来，别从零重挖。
+        # 实证：6506f363（有逐字符盲注 tool_output，3.9）回炉后变成 f2db745c（证据更弱，0.6）——
+        # 回炉把好证据丢了，越挖越差。
+        carry = ctx.get("carry_over") or {}
+        if isinstance(carry, dict) and any(
+                carry.get(k) for k in ("poc", "raw_request", "raw_response", "evidence_sample")):
+            parts.append("")
+            parts.append("📎 上一轮已留的证据（直接复用，不要重新泛扫、不要重造）：")
+            if carry.get("poc"):
+                parts.append("- 已验 PoC：%s" % str(carry["poc"])[:600].replace("\n", " ⏎ "))
+            if carry.get("raw_request"):
+                parts.append("- 已抓原始请求：%s" % str(carry["raw_request"])[:600].replace("\n", " ⏎ "))
+            if carry.get("raw_response"):
+                parts.append("- 已抓原始响应：%s" % str(carry["raw_response"])[:600].replace("\n", " ⏎ "))
+            if carry.get("evidence_sample"):
+                parts.append("- 已提数据样本：%s" % str(carry["evidence_sample"])[:600].replace("\n", " ⏎ "))
+            if carry.get("cache_keys"):
+                parts.append("- 已落盘旁证键：%s" % ", ".join(str(k) for k in list(carry["cache_keys"])[:10]))
+            parts.append("只在缺环处补证；已经跑通的部分不要重跑一遍。")
         parts += [
             "",
             "审核判定：线索真实有价值，但利用链没打穿，所以打回让你专门攻这一个点。",
@@ -839,6 +925,8 @@ class Worker:
                         (result.get("guidance") or "")
                         + " 检测到 JS/SPA/前端接口信号；下一轮可使用 analyze_javascript 提取接口和密钥线索。"
                     ).strip()
+            self._remember_probe_key("http_request", "%s %s" % (str(args.get("method") or "GET").upper(), url),
+                                     result)
             return result
 
         if name == "analyze_javascript":
@@ -881,12 +969,14 @@ class Worker:
                     ),
                 }
             self._emit("tool_shell", round=rnd, command=command[:200])
-            return self.executor.run_shell(
+            result = self.executor.run_shell(
                 command,
                 timeout=args.get("timeout"),
                 confirm_destructive=args.get("confirm_destructive", False),
                 confirm_reason=args.get("confirm_reason") or "",
             )
+            self._remember_probe_key("run_shell", command, result)
+            return result
 
         if name == "decode_transform":
             self._mark_tool_used(name, rnd)
@@ -920,15 +1010,12 @@ class Worker:
             )
 
         if name == "fofa_lookup":
+            # 资产测绘已拆到独立 Agent（app/recon），Hunter worker 不再提供测绘查询工具。
             self._mark_tool_used(name, rnd)
-            query = (args.get("query") or "").strip()
-            if not query:
-                return self._tool_arg_error(
-                    "fofa_lookup", "query",
-                    '必须传 FOFA 语法（如 ip="1.2.3.4"）；无明确测绘需求就别空调用。',
-                )
-            self._emit("tool_fofa_lookup", round=rnd, query=query[:120])
-            return self.executor.fofa_lookup(query=query, size=args.get("size", 10))
+            return {
+                "ok": False,
+                "error": "资产测绘已独立为测绘 Agent，Hunter worker 不再做资产测绘（无 fofa_lookup）。请直接基于目标站点 http_request 验证归属/接口。",
+            }
 
         if name == "session_set":
             self._mark_tool_used(name, rnd)
@@ -987,10 +1074,50 @@ class Worker:
                         "只有真不可达/纯静态/无交互，或线索已验证打不穿，才 finish(no_vuln)。"
                     ),
                 }
+            deep_lead = (args.get("deepen_lead") or "").strip()
+            deep_anchor = (args.get("deepen_anchor") or "").strip()
+            if deep_lead:
+                # 审核（独立上下文）裁行/不行，不做死规则匹配。
+                # 规则（用户裁决）：审核最多拦 2 次，第 3 次起无条件放行；
+                # **每次审核都把原因回给 worker**，由它自己判断要不要硬抗。
+                self._deepen_attempts += 1
+                _ok, _why = self._judge_deepen_request(
+                    deep_lead, deep_anchor, str(args.get("summary") or ""))
+                if _ok:
+                    deep_lead = "[审核通过：%s] %s" % (_why[:80] or "有立足点", deep_lead)
+                elif self._deepen_attempts < 3:
+                    # 前两次被否：决策 + 原因 + 本轮真通过的入口一起回给 worker
+                    self._deepen_refused_once = True
+                    self._emit("deepen_lead_denied", round=rnd,
+                               attempt=self._deepen_attempts, reason=_why[:200])
+                    return {
+                        "ok": False,
+                        "kind": "deepen_denied",
+                        "decision": "reject",
+                        "attempt": self._deepen_attempts,
+                        "reason": _why,
+                        "verified_this_round": ["%s %s (%s)" % (e["method"], e["url"], e["status"])
+                                                for e in self._verified_entries[-5:]],
+                        "guidance": (
+                            "审核第 %d 次不同意再给一轮，理由是上面的 reason。你现在有两个选择：\n"
+                            "① 接受——直接 finish(verdict=no_vuln) 结束，别浪费预算；\n"
+                            "② 不接受——如果你确实还有凭据没交出来，重新调一次 finish，"
+                            "把 deepen_lead 写具体（点名接口/凭证、下一步做什么），"
+                            "或先补跑一次能证明立足点的请求再来申请。"
+                            % self._deepen_attempts
+                        ),
+                    }
+                else:
+                    # 第 3 次起：仍然审一次拿到原因，但无条件放行（用户裁决）
+                    self._emit("deepen_lead_allowed_after_refusal", round=rnd,
+                               attempt=self._deepen_attempts, reason=_why[:200])
+                    deep_lead = "[审核仍拒·第%d次申请硬抗放行：%s] %s" % (
+                        self._deepen_attempts, _why[:60], deep_lead)
             self._finished = {
                 "verdict": args.get("verdict", "no_vuln"),
                 "summary": args.get("summary", ""),
-                "deepen_lead": (args.get("deepen_lead") or "").strip(),
+                "deepen_lead": deep_lead,
+                "deepen_anchor": deep_anchor,
             }
             self._report_provider_success()
             self._emit("worker_finish", verdict=self._finished["verdict"],
@@ -998,7 +1125,13 @@ class Worker:
                        deepen_lead=self._finished["deepen_lead"][:300])
             return {"ok": True, "message": "已记录结束。"}
 
-        return {"ok": False, "error": f"未知工具: {name}"}
+        return {
+            "ok": False,
+            "kind": "arg_error",
+            "error": "未知工具: %s —— 本任务没有这个工具，不要重复调用它。" % name,
+            "guidance": "可用工具就是本轮 tools 列表里的那些（http_request / run_shell 足以完成绝大多数验证）。"
+                        "要么换成可用的工具，要么直接 finish。",
+        }
 
     def _mark_tool_used(self, name: str, rnd: int) -> None:
         self._tool_counts[name] = self._tool_counts.get(name, 0) + 1
@@ -1376,6 +1509,18 @@ class Worker:
             self._emit("finding_invalid", errors=str(e))
             return {"ok": False, "error": f"Finding 校验失败，请修正后重新提交: {e}"}
 
+        # ===== 资产归属：交给 AI 判，不靠字段透传 =====
+        # 事故背景：collector 曾把 FOFA 的 org（China Education and Research Network
+        # Center）直接当 school 写进 target，959 个目标全污染，worker 照抄后厂商
+        # 填成「中国教育和科研计算机网（CERNET）」——运营商不是资产归属单位。
+        # 这里把离线网段、FOFA org、站点证书/页脚/水印一起给模型，由它判断并写依据。
+        try:
+            from app.agents.ownership import judge_and_apply
+            judge_and_apply(finding, self.llm, target_meta=self.target_meta,
+                            emit=self._emit)
+        except Exception:
+            pass
+
         if not self._enterprise:
             bomb_block = edu_bombing_block_reason(finding)
             if bomb_block:
@@ -1420,6 +1565,10 @@ class Worker:
                 "error": "该漏洞命中统一查重库（历史提交/已驳回/通杀明细），已拦截。不要再次提交同一漏洞，继续挖其它点或 finish。",
             }
 
+        # 真跑过的取证旁证随 finding 落库，供 reviewer 复现会话直接取用
+        # （http_request / run_shell 的 json+txt 缓存，不含截图）。
+        finding.evidence_cache_keys = list(getattr(self, "_repro_cache_keys", []) or [])
+
         self.findings.append(finding)
         # 携带完整 finding 供 orchestrator 实时落库（进程被打断时不丢洞）。
         self._emit(
@@ -1429,7 +1578,163 @@ class Worker:
             vuln_type=finding.vuln_type,
             finding=finding.model_dump(mode="json"),
         )
-        return {"ok": True, "message": f"已收录漏洞「{finding.title}」（{finding.severity_claimed.value}）。可继续挖其它漏洞或调用 finish。"}
+        message = f"已收录漏洞「{finding.title}」（{finding.severity_claimed.value}）。可继续挖其它漏洞或调用 finish。"
+        return {"ok": True, "message": message}
+
+    def _remember_probe_key(self, kind: str, key_text: str, result: Any) -> None:
+        """把一次取证（http_request / run_shell）落盘成 _cache 旁证，并记下键。
+
+        reviewer 的复现会话只从 evidence_cache_keys + _cache 取 worker 执行记录；
+        http_request/run_shell 原来完全不落盘，于是复现会话拿到的旁证永远是空，
+        只能从零重跑 → 多步链跑不完/目标限流就连不上 → 真洞被判「复现未通过」。
+        """
+        try:
+            if not isinstance(result, dict) or result.get("blocked"):
+                return
+            if result.get("ok") is False:
+                return
+            from app.tools.executor import cache_probe_evidence
+            key = cache_probe_evidence(kind, key_text, result)
+            if key and key not in self._repro_cache_keys:
+                self._repro_cache_keys.append(key)
+                if len(self._repro_cache_keys) > 40:
+                    self._repro_cache_keys = self._repro_cache_keys[-40:]
+            # B：同时登记"真跑通"的入口（交棒深挖的凭据池）+ 本轮试过的方向（审核要看）
+            if kind == "http_request":
+                _code = result.get("status_code")
+                _url = str(result.get("url") or "")
+                self._record_verified(key_text, _code, _url)
+                self._record_probe(key_text, _code, _url)
+            else:
+                self._record_verified_from_shell(key_text, result)
+                self._record_probe(key_text, result.get("exitCode"), "")
+        except Exception:
+            pass
+
+    # ===== B：交棒深挖的实证门槛 =====
+    # 病根：808 次 auto_deepen（worker 空手交棒）→ 只有 8 个目标真出洞（98% 空转）。
+    # 所以「我说发现了线索」不算，必须在**本轮真跑通过**的入口里点名一条。
+    @staticmethod
+    def _norm_path(u: str) -> str:
+        try:
+            from urllib.parse import urlparse
+            raw = str(u or "").strip()
+            p = urlparse(raw if "//" in raw else "//" + raw)
+            path = (p.path or "/").rstrip("/").lower()
+            return path
+        except Exception:
+            return ""
+
+    def _record_verified(self, method: str, status: Any, url: str) -> None:
+        try:
+            code = int(status or 0)
+        except (TypeError, ValueError):
+            return
+        if not (200 <= code < 400):
+            return
+        path = self._norm_path(url or method)
+        if not path or path == "/":
+            return
+        entry = {"method": str(method or "GET").upper(), "url": str(url or "")[:300], "path": path,
+                 "status": code, "ts": int(time.time())}
+        for e in self._verified_entries:
+            if e["path"] == path and e["method"] == entry["method"]:
+                return
+        self._verified_entries.append(entry)
+        if len(self._verified_entries) > 30:
+            self._verified_entries = self._verified_entries[-30:]
+
+    def _record_verified_from_shell(self, command: str, result: dict) -> None:
+        """run_shell 里 curl 拿到 2xx 也算实证（worker 常用 shell 取证）。"""
+        out = str(result.get("stdout") or "")
+        # 两种常见取证形态都认：
+        #   ① curl -i / -s 打印了 "HTTP/1.1 200"
+        #   ② curl -w '%{http_code}' 只打印一个纯状态码 "200"
+        hit = re.search(r"HTTP/[0-9.]+\s+([23]\d\d)", out)
+        if not hit:
+            m = re.search(r"(?m)^\s*([23]\d\d)\s*$", out)
+            hit = m
+        if not hit:
+            return
+        for m in re.finditer(r"https?://[^\s'\"<>|;]+", command or ""):
+            self._record_verified("GET", int(hit.group(1)), m.group(0))
+
+    def _record_probe(self, key_text: str, code: Any, url: str = "") -> None:
+        """记录本轮试过的每一条请求（含 403/404/失败）——审核裁决时要看方向有没有试过。"""
+        try:
+            line = "%s -> %s" % (str(key_text or "")[:160], code if code is not None else "?")
+            self._probe_log.append({"line": line, "ts": int(time.time())})
+            if len(self._probe_log) > 25:
+                self._probe_log = self._probe_log[-25:]
+        except Exception:
+            pass
+
+    def _anchor_verified(self, anchor: str) -> tuple[bool, str]:
+        """校验交棒凭据：必须点名一条本轮真跑通（2xx/3xx、有响应体）的入口。"""
+        a = str(anchor or "").strip()
+        if not a:
+            return False, "交棒没有给 deepen_anchor（缺本轮真跑通的入口）"
+        path = self._norm_path(a)
+        if not path or path == "/":
+            return False, "deepen_anchor 必须带具体路径（光给域名/根路径不算实证）"
+        for e in self._verified_entries:
+            if e["path"] == path:
+                return True, "ok"
+            # 允许 anchor 指到已验证路径的子路径（如 /api/admin/users/1 → /api/admin/users）
+            if path.startswith(e["path"] + "/") or e["path"].startswith(path + "/"):
+                return True, "ok"
+        return False, "deepen_anchor 不在本轮已验证入口里（没真跑通过这条）"
+
+    # ===== 交棒深挖：走审核决策，不做死规则匹配 =====
+    # 用户定的框架：worker 申请深挖 → 审核（新上下文，只看申请+证据）只回答「行/不行」+ 原因
+    # → 把决策和原因回给 worker → worker 自己判断要不要硬抗（硬抗就放行）。
+    _DEEPEN_JUDGE_SYS = (
+        "你是深挖申请的审核员。worker 挖了一轮没打穿，现在申请再给一整轮预算去继续挖。\n"
+        "你只回答两件事：行，还是不行；以及一句话原因。判断标准：\n"
+        "· 行：它拿出了**本轮真实取证到的立足点**（一个真跑通过的接口/拿到的凭证/可控参数/"
+        "能读到的数据），并且顺着它能说清下一步具体做什么、做成会是什么新危害。\n"
+        "· 不行：只有猜测、只看到页面/首页/静态资源、证据是它自己复述而没有可核对痕迹、"
+        "下一步说不清、或者做成了也只是重复已有结论。\n"
+        "宁可不同意：再给一轮是整轮预算，代价很高。\n"
+        "只输出 JSON：{\"approve\": true 或 false, \"reason\": \"一句话原因\"}"
+    )
+
+    def _judge_deepen_request(self, lead: str, anchor: str, summary: str) -> tuple[bool, str]:
+        """让审核（独立上下文）裁决这次深挖申请。返回 (是否通过, 原因)。
+
+        上下文给全（用户要求）：申请、自述凭据、本轮真跑通的入口、**本轮试过的所有方向及其返回**。
+        审核挂了/输出不可解析 → 放行（不能因为审核不可用把正常流程卡死）。
+        """
+        try:
+            entries = ["%s %s (%s)" % (e["method"], e["url"], e["status"])
+                       for e in self._verified_entries[-8:]]
+            payload = {
+                "target": str(self.target or "")[:200],
+                "worker_summary": str(summary or "")[:800],
+                "deepen_lead": str(lead or "")[:800],
+                "worker_declared_anchor": str(anchor or "")[:300],
+                "verified_this_round": entries,
+                "probes_this_round": [p["line"] for p in (self._probe_log or [])[-15:]],
+                "attempt_no": self._deepen_attempts,
+            }
+            msg = self.llm.chat(
+                [{"role": "system", "content": self._DEEPEN_JUDGE_SYS},
+                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+                max_tokens=200,
+            )
+            text = str(getattr(msg, "content", "") or "").strip()
+            m = re.search(r"\{.*\}", text, re.S)
+            data = json.loads(m.group(0)) if m else {}
+            if isinstance(data, dict) and "approve" in data:
+                return bool(data.get("approve")), str(data.get("reason") or "")[:300]
+            low = text.lower()
+            if "不行" in text or "reject" in low or "false" in low:
+                return False, text[:300] or "审核未通过"
+            if "行" in text or "approve" in low or "true" in low:
+                return True, text[:300] or "审核通过"
+        except Exception as exc:  # noqa: BLE001 - 审核不可用不能卡死挖掘
+            self._emit("deepen_judge_error", error=str(exc)[:200])
+        return True, "审核不可用或输出不可解析，按放行处理"
 
     def _weak_write_evidence_reason(self, finding: Finding) -> str:
         """拦截 EduSRC 最常见半成品：写接口返回成功但影响 0 行。

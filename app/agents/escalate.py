@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from typing import Any, Callable, Optional
 
@@ -26,6 +27,20 @@ _ESCALATE_TOOLS = ESCALATE_TOOL_SCHEMAS + SESSION_TOOL_SCHEMAS
 # 扩大危害只在已确认据点上做纵向升级，必须有限轮数：打不动就撤，不恋战。
 # 10 轮：给"伪造凭证→登入→翻数据/找写操作"这类多步升级留足空间，又不至于无限恋战。
 _MAX_ROUNDS = int(os.environ.get("ESCALATE_MAX_ROUNDS", "10"))
+# 申请制（用户裁决 2026-11-10）：跑满主预算后可申请加轮，**不设最多次数**，
+# 由审核（独立上下文）判断；审核最多拦 2 次，第 3 次起无条件加（与 worker 交棒同规则）。
+# 但保留一个绝对硬上限防止跑飞：ESCALATE_HARD_CAP=40。
+_HARD_CAP = int(os.environ.get("ESCALATE_HARD_CAP", "40"))
+_EXTEND_STEP = int(os.environ.get("ESCALATE_EXTEND_ROUNDS", "5"))
+
+_ESCALATE_JUDGE_SYS = (
+    "你是升级申请的审核员。升级 Hunter 跑了一轮没把危害做大，现在申请再给几轮预算。\n"
+    "你只回答两件事：行，还是不行；一句原因。判断标准：\n"
+    "· 行：它已经拿到真实立足点（跑通的接口/拿到的凭证/可读的数据），"
+    "并且说清还差哪一步、做成之后危害会怎么变（等级提升或影响面量级变化）。\n"
+    "· 不行：只有猜测、原地打转、下一步说不清、或做成也不比原漏洞更严重。\n"
+    "宁可不同意。只输出 JSON：{\"approve\": true 或 false, \"reason\": \"一句话原因\"}"
+)
 
 
 class EscalateResult:
@@ -86,7 +101,10 @@ class EscalateHunter:
             {"role": "user", "content": self._brief()},
         ]
         rounds = 0
-        while _MAX_ROUNDS <= 0 or rounds < _MAX_ROUNDS:
+        budget = _MAX_ROUNDS if _MAX_ROUNDS > 0 else _HARD_CAP
+        self._more_requests = 0
+        self._tool_trace: list[str] = []
+        while rounds < budget:
             if self.cancel_event.is_set():
                 self.executor.cancel_running()
                 return EscalateResult({"error": "扩大危害深挖已被取消"})
@@ -123,7 +141,11 @@ class EscalateHunter:
                 # 工具执行异常也要落一条 tool 响应：保证 assistant.tool_calls ↔ tool 配对完整，
                 # 且异常不冒泡打断整个升级 agent（与 worker 一致的续跑健壮性）。
                 try:
-                    result = self._dispatch(tc.function.name, args)
+                    self._tool_trace.append(tc.function.name)
+                    if tc.function.name == "request_more_rounds":
+                        result, budget = self._handle_more_rounds(args, budget, rounds)
+                    else:
+                        result = self._dispatch(tc.function.name, args)
                 except Exception as e:
                     result = {"ok": False, "error": f"工具执行异常: {type(e).__name__}: {e}"}
                     self._emit("escalate_error", error=str(e))
@@ -137,7 +159,66 @@ class EscalateHunter:
         if self._result is not None:
             return EscalateResult(self._result)
         # 到达轮数上限仍无结论：视作未能升级，安静放弃。
-        return EscalateResult({"escalated": False, "reason": f"未在 {_MAX_ROUNDS} 轮内实现显著升级"})
+        return EscalateResult({"escalated": False,
+                               "reason": f"未在 {rounds} 轮内实现显著升级（预算 {budget}）"})
+
+    # ===== 申请加轮：审核裁决，不做死规则 =====
+    def _judge_more_rounds(self, reason: str, anchor: str, rounds: int) -> tuple[bool, str]:
+        try:
+            payload = {
+                "finding_title": str((self.finding or {}).get("title") or "")[:200],
+                "already_rounds": rounds,
+                "apply_reason": str(reason or "")[:600],
+                "declared_anchor": str(anchor or "")[:300],
+                "recent_tools": [str(m.get("_tool") or "") for m in self._recent_tool_names(12)],
+            }
+            msg = self.llm.chat(
+                [{"role": "system", "content": _ESCALATE_JUDGE_SYS},
+                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+                max_tokens=200,
+            )
+            text = str(getattr(msg, "content", "") or "").strip()
+            m = re.search(r"\{.*\}", text, re.S)
+            data = json.loads(m.group(0)) if m else {}
+            if isinstance(data, dict) and "approve" in data:
+                return bool(data.get("approve")), str(data.get("reason") or "")[:300]
+            low = text.lower()
+            if "不行" in text or "reject" in low or "false" in low:
+                return False, text[:300] or "审核未通过"
+            if "行" in text or "approve" in low or "true" in low:
+                return True, text[:300] or "审核通过"
+        except Exception as exc:  # noqa: BLE001 - 审核挂了不能卡死升级
+            self._emit("escalate_judge_error", error=str(exc)[:200])
+        return True, "审核不可用或输出不可解析，按放行处理"
+
+    def _recent_tool_names(self, n: int) -> list[dict]:
+        """给审核看的"最近用过哪些工具"（判断它是不是在重复同一动作）。"""
+        try:
+            return [{"_tool": t} for t in (getattr(self, "_tool_trace", []) or [])[-n:]]
+        except Exception:
+            return []
+
+    def _handle_more_rounds(self, args: dict, budget: int, rounds: int) -> tuple[dict, int]:
+        """申请加轮：审核最多拦 2 次，第 3 次起无条件加；每次都给原因。"""
+        reason = str(args.get("reason") or "")[:400]
+        anchor = str(args.get("anchor") or "")[:200]
+        self._more_requests = getattr(self, "_more_requests", 0) + 1
+        if budget >= _HARD_CAP:
+            return ({"granted": False, "totalRounds": budget,
+                     "note": f"已达硬上限 {_HARD_CAP} 轮，请收尾"}, budget)
+        approve, why = self._judge_more_rounds(reason, anchor, rounds)
+        forced = self._more_requests >= 3
+        if approve or forced:
+            new_budget = min(budget + _EXTEND_STEP, _HARD_CAP)
+            self._emit("escalate_extended", extra=new_budget - budget, total=new_budget,
+                       attempt=self._more_requests, forced=forced, reason=why[:200])
+            return ({"granted": True, "extraRounds": new_budget - budget, "totalRounds": new_budget,
+                     "note": ("第%d次申请%s（审核意见：%s）" %
+                              (self._more_requests, "硬抗放行" if forced else "审核通过", why))}, new_budget)
+        self._emit("escalate_extend_denied", attempt=self._more_requests, reason=why[:200])
+        return ({"granted": False, "totalRounds": budget, "reason": why,
+                 "note": "审核不同意加轮，理由见 reason。你可以接受并收尾，"
+                         "或把还差的那一步写具体后坚持再申请一次。"}, budget)
 
     def _dispatch(self, name: str, args: dict) -> dict:
         if self.cancel_event.is_set():

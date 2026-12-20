@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import logging
 import re
 import time
 
@@ -22,7 +21,6 @@ from app.llm.client import (
     llm_request_url,
 )
 from app.tools.netguard import SsrfBlocked, assert_safe_outbound_url
-from app.tmp_cleanup import cleanup_tmp, get_tmp_stats
 from app.workdir_cleanup import cleanup_workdir, get_workdir_stats
 from app.ui_prefs import (
     MAX_WALLPAPER_BYTES,
@@ -45,8 +43,6 @@ from app.settings_service import (
     resolve_llm_providers,
     update_settings,
 )
-
-logger = logging.getLogger("autohunter.api.settings")
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -117,6 +113,8 @@ class LLMTestRequest(BaseModel):
     protocol: str | None = None
     temperature: float | None = None
     providers: list[dict] | None = None
+    # 可选探测：with_vision=True 时在连通性/工具调用之外再探一次读图能力
+    with_vision: bool = False
 
 
 _TEST_SECRET_RE = re.compile(
@@ -152,6 +150,8 @@ def _llm_test_error_copy(result: dict) -> str:
         f"latency_ms={result.get('latency_ms') or 0}",
         f"tool_calling={result.get('tool_calling') or '-'}",
     ]
+    if result.get("vision") is not None:
+        lines.append(f"vision={result.get('vision')}")
     if result.get("error"):
         lines.append(f"error={result['error']}")
     if result.get("reply"):
@@ -270,7 +270,7 @@ async def _probe_tool_calling(url: str, headers: dict, model: str, protocol: str
         return "unknown"
 
 
-async def _test_llm_one(name: str, provider: LLMConfig) -> dict:
+async def _test_llm_one(name: str, provider: LLMConfig, *, with_vision: bool = False) -> dict:
     import httpx
 
     protocol = normalize_llm_protocol(provider.protocol)
@@ -354,6 +354,14 @@ async def _test_llm_one(name: str, provider: LLMConfig) -> dict:
         result.update(ok=True, reply=reply[:80])
         # 连通性 OK 后再探一次工具调用能力（额外一次小请求，仅测试按钮触发，不碰挖洞）。
         result["tool_calling"] = await _probe_tool_calling(url, headers, provider.model, protocol)
+        # 可选：再探一次读图能力（发 1x1 PNG 问颜色）。默认关，前端勾选「测试读图」才发。
+        if with_vision:
+            try:
+                from app.llm.vision import probe_vision
+                result["vision"] = probe_vision(provider)["vision"]
+            except Exception as exc:  # noqa: BLE001
+                result["vision"] = "unknown"
+                result["vision_error"] = str(exc)[:200]
         result["error_copy"] = _llm_test_error_copy(result)
         # 测试成功不清生产熔断器（否则会抹掉真实 cooldown，让 worker 立即冲击刚被限流的端点）。
         return result
@@ -372,7 +380,8 @@ async def test_llm(body: LLMTestRequest, session: AsyncSession = Depends(get_ses
     providers = _test_configs(body)
     if not providers:
         return {"ok": False, "results": [], "error": "未配置可用 LLM 端点", "error_copy": "ok=false\nerror=未配置可用 LLM 端点"}
-    results = [await _test_llm_one(name, provider) for name, provider in providers]
+    results = [await _test_llm_one(name, provider, with_vision=body.with_vision)
+               for name, provider in providers]
     copy_parts = [item.get("error_copy") or _llm_test_error_copy(item) for item in results]
     return {
         "ok": all(item["ok"] for item in results),
@@ -410,27 +419,9 @@ async def put_settings(
 
 @router.get("/workdir/stats")
 async def workdir_stats():
-    """工作目录和容器内 /tmp 的占用。临时目录统计失败时降级为 null。"""
+    """获取工作目录磁盘占用统计。"""
     loop = asyncio.get_running_loop()
-    payload = await loop.run_in_executor(None, get_workdir_stats)
-    try:
-        payload["tmp"] = await loop.run_in_executor(None, get_tmp_stats)
-    except Exception:
-        logger.warning("获取 /tmp 占用统计失败", exc_info=True)
-        payload["tmp"] = None
-    return payload
-
-
-@router.post("/workdir/tmp-cleanup")
-async def tmp_cleanup(
-    retention_days: int | None = Query(default=None, ge=0, le=365, description="保留天数，留空用配置默认值，0=不按天数清"),
-    dry_run: bool = Query(default=True, description="默认只模拟；要真删必须 dry_run=false"),
-):
-    """手动触发容器内 /tmp 清理（按天数 + 总量上限）。"""
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(
-        None, functools.partial(cleanup_tmp, retention_days=retention_days, dry_run=dry_run)
-    )
+    return await loop.run_in_executor(None, get_workdir_stats)
 
 
 @router.post("/workdir/cleanup")

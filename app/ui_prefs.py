@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from app.db.session import DB_PATH
+from app.paths import data_dir
 
 WALLPAPER_STEM = "ui-wallpaper"
 MAX_WALLPAPER_BYTES = 3 * 1024 * 1024
@@ -24,12 +24,11 @@ DEFAULT_UI = {
     "wallpaperUrl": "",
     "wallpaperFit": "cover",
     "wallpaperDim": 0.28,
+    "cardAlpha": 1.0,
+    "glassMode": "off",
     "saved": False,
 }
 
-
-def data_dir() -> Path:
-    return Path(DB_PATH).resolve().parent
 
 
 def wallpaper_paths() -> list[Path]:
@@ -111,6 +110,24 @@ def _safe_url(value: Any) -> str:
     return raw[:2000]
 
 
+def _normalize_glass_mode(mode: Any, legacy_bool: Any = None) -> str:
+    """玻璃模式：off / liquid / solid（兼容旧的布尔 glass 字段）。"""
+    if mode in ("off", "liquid", "solid"):
+        return mode
+    if legacy_bool is True:
+        return "liquid"
+    return DEFAULT_UI["glassMode"]
+
+
+def _clamp_card_alpha(value: Any) -> float:
+    """卡片透明度：0.3~1.0，1 = 不透明（外观设置用）。"""
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_UI["cardAlpha"]
+    return max(0.3, min(1.0, round(n, 3)))
+
+
 def normalize_ui(raw: Any, *, saved: bool | None = None) -> dict[str, Any]:
     src = dict(raw or {}) if isinstance(raw, dict) else {}
     kind = str(src.get("wallpaperKind") or "none").strip().lower()
@@ -138,6 +155,8 @@ def normalize_ui(raw: Any, *, saved: bool | None = None) -> dict[str, Any]:
         "wallpaperUrl": url if kind == "url" else "",
         "wallpaperFit": "contain" if src.get("wallpaperFit") == "contain" else "cover",
         "wallpaperDim": _clamp_dim(src.get("wallpaperDim", src.get("wallpaper_dim"))),
+        "cardAlpha": _clamp_card_alpha(src.get("cardAlpha")),
+        "glassMode": _normalize_glass_mode(src.get("glassMode"), src.get("glass")),
         "saved": mark,
         "wallpaperSet": kind == "file" and current_wallpaper() is not None,
         "wallpaperVersion": int(current_wallpaper().stat().st_mtime) if current_wallpaper() else 0,

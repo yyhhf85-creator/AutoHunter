@@ -109,21 +109,6 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
-            "name": "fofa_lookup",
-            "description": "只读资产测绘（走任务所选引擎 FOFA/Quake/Hunter/…，统一用 FOFA 语法书写、自动翻译）：①确认目标归属(org/备案/证书)把 owner 填准；②查同 IP/同域开放的端口服务找隐藏攻击面。只测绘不碰目标。拿裸 IP/确认不了归属时尤其有用。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": 'FOFA 语法（非 FOFA 引擎自动翻译），如 ip="1.2.3.4" / host="example.com" / domain="x.com"'},
-                    "size": {"type": "integer", "description": "返回样本数，默认 10，最大 30", "default": 10},
-                },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "check_duplicate_finding",
             "description": "提交漏洞前查重：用类型/标题/URL 对比全局同系统历史漏洞。只拦同系统同洞；duplicate=true 时不要再 submit，同系统其它 endpoint/类型/证据链可继续挖。",
             "parameters": {
@@ -267,6 +252,15 @@ TOOL_SCHEMAS = [
                             "但本轮没把它打穿成完整漏洞时填写：用一句话给出下一轮该如何顺着这个据点深挖的"
                             "具体方向（如：用拿到的 token 调 /api/admin/users 验证越权；用泄露的 ak/sk 调 OSS 列桶）。"
                             "没有可深挖的明确线索就留空。这会触发系统自动再派一轮定向深挖。"
+                            "⚠ 填了它就必须同时填 deepen_anchor，否则系统拒绝交棒。"
+                        ),
+                    },
+                    "deepen_anchor": {
+                        "type": "string",
+                        "description": (
+                            "交棒凭据：一个你**本轮真跑过并拿到响应**的 URL 或 path"
+                            "（http_request 或 curl 都算），审核会拿它核对你是不是真有立足点。"
+                            "例：/api/admin/users、/prod-api/system/agent/list。光给域名不算。"
                         ),
                     },
                 },
@@ -383,13 +377,12 @@ KILLSWEEP_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "fofa_search",
-            "description": "用 FOFA 语法圈定同款系统并统计规模（走任务所选测绘引擎，查询按该引擎官网语法原样发送）。先 count_only 看命中量，确认后再取样本。FOFA 通杀查询使用全量库。",
+            "description": "用 FOFA 语法圈定同款系统并统计规模（走任务所选测绘引擎，非 FOFA 自动翻译）。返回命中总量(size)和样本资产列表（host/title/org）。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "FOFA 查询语法。优先 icon_hash、cert、独特 title，不要用 login/后台/Error 这类泛词。"},
+                    "query": {"type": "string", "description": "FOFA 查询语法，如 title=\"XX系统\" || body=\"特征字符串\""},
                     "edu_only": {"type": "boolean", "description": "是否只统计教育行业(自动叠加 .edu.cn/教育 org 限定)，默认 false 即全网", "default": False},
-                    "count_only": {"type": "boolean", "description": "只验证语法和命中总量，不返回样本。第一条查询必须为 true。", "default": False},
                 },
                 "required": ["query"],
             },
@@ -551,6 +544,27 @@ ESCALATE_TOOL_SCHEMAS = [
                     "impact_count": {"type": "integer", "description": "可量化的受影响对象数量（遍历/接管规模），无则填 0"},
                 },
                 "required": ["vuln_type", "title", "severity", "description", "poc", "raw_response"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "request_more_rounds",
+            "description": (
+                "申请追加升级轮次。只在你已经跑通了一部分、还差关键一步就能把危害做大时用；"
+                "申请时必须写清『已经拿到什么』和『还差哪一步』，审核会据此裁决行/不行。"
+                "审核不同意会把原因回给你，你可以接受收尾，也可以坚持再申请一次。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string",
+                               "description": "已拿到的立足点 + 还差哪一步（具体到接口/动作）"},
+                    "anchor": {"type": "string",
+                               "description": "可选：本轮真跑通的那个 URL/path（审核核对用）"},
+                },
+                "required": ["reason"],
             },
         },
     },

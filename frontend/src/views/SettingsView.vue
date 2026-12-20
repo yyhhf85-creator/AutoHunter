@@ -34,9 +34,6 @@ const workdirCleaning = ref(false);
 const workdirStats = ref(null);
 const workdirResult = ref(null);
 const cleanupRetentionDays = ref(7);
-const tmpCleaning = ref(false);
-const tmpResult = ref(null);
-const tmpRetentionDays = ref(2);
 const backupLoading = ref(false);
 const backupBusy = ref("");
 const backupStats = ref(null);
@@ -134,24 +131,14 @@ const form = reactive({
   temperature: 0.3,
   api_key_set: false,
   llm_providers: [],
-  fofa_key: "",
-  fofa_key_set: false,
-  fofa_base_url: "",
-  max_pages: 20,
-  page_size: 100,
-  default_intent_mode: "",
-  default_engine: "fofa",
-  engines: {},
-  available_engines: [],
+  vision_enabled: false,
+  vision_model: "",
+  vision_max_tokens: 4096,
   concurrency: 3,
   deepen_cap: 2,
   skip_score_threshold: -10,
   worker_prompt_version: "legacy",
 });
-
-const engineKeysSetCount = computed(() =>
-  Object.values(form.engines || {}).filter((e) => e && e.key_set).length
-);
 
 function toast(m) {
   toastMsg.value = m;
@@ -373,6 +360,14 @@ function resultText(item) {
     };
     parts.push(tc[item.tool_calling] || "");
   }
+  if (item.vision) {
+    const vc = {
+      yes: "读图 ✓ 支持图片输入",
+      no: "读图 ✗ 不支持图片输入（开启读图开关也无法看截图）",
+      unknown: "读图 ? 未确定（模型未给出明确回答；若模型是思考型可忽略，实际使用以 view_image 返回为准）",
+    };
+    parts.push(vc[item.vision] || "");
+  }
   if (!item.ok && item.error) parts.push(item.error);
   return parts.filter(Boolean).join(" · ");
 }
@@ -498,6 +493,7 @@ async function testSingleLlm() {
       model: form.model,
       protocol: form.protocol,
       temperature: Number(form.temperature),
+      with_vision: !!form.vision_enabled,
     });
     llmTest.value = res;
     toast(res.ok ? "LLM 测试通过" : "LLM 测试失败");
@@ -520,7 +516,7 @@ async function testLlmProvider(idx) {
     if (!payload.base_url || !payload.model || (!payload.api_key && !payload.key_ref)) {
       throw new Error(`LLM 端点 #${idx + 1} 配置不完整`);
     }
-    const res = await api.testLLM({ providers: [payload] });
+    const res = await api.testLLM({ providers: [payload], with_vision: !!form.vision_enabled });
     llmTest.value = res;
     applyLlmHealthResults(res.results || []);
     toast(res.ok ? `端点 #${idx + 1} 测试通过` : `端点 #${idx + 1} 测试失败`);
@@ -552,33 +548,9 @@ async function load() {
     form.api_key_set = s.llm?.api_key_set;
     llmMode.value = s.llm?.mode === "pool" ? "pool" : "single";
     loadLlmProviders(s.llm?.providers || []);
-    form.fofa_key = "";
-    form.fofa_key_set = s.fofa?.key_set;
-    form.fofa_base_url = s.fofa?.base_url || "";
-    form.max_pages = s.fofa?.max_pages ?? 20;
-    form.page_size = s.fofa?.page_size ?? 100;
-    form.default_intent_mode = s.fofa?.default_intent_mode || "";
-    form.default_engine = s.defaults?.engine || "fofa";
-    form.available_engines = s.available_engines || [];
-    const engView = s.engines || {};
-    const nextEngines = {};
-    for (const meta of form.available_engines) {
-      const name = meta.name;
-      const cur = engView[name] || {};
-      nextEngines[name] = {
-        display_name: meta.display_name || cur.display_name || name,
-        key: "",
-        key_set: !!cur.key_set,
-        base_url: cur.base_url || "",
-      };
-    }
-    if (nextEngines.fofa && !nextEngines.fofa.key_set && s.fofa?.key_set) {
-      nextEngines.fofa.key_set = true;
-    }
-    if (nextEngines.fofa && !nextEngines.fofa.base_url && s.fofa?.base_url) {
-      nextEngines.fofa.base_url = s.fofa.base_url;
-    }
-    form.engines = nextEngines;
+    form.vision_enabled = !!s.llm?.vision_enabled;
+    form.vision_model = s.llm?.vision_model || "";
+    form.vision_max_tokens = s.llm?.vision_max_tokens ?? 4096;
     form.concurrency = s.defaults?.concurrency ?? 3;
     form.deepen_cap = s.defaults?.deepen_cap ?? 2;
     form.skip_score_threshold = s.defaults?.skip_score_threshold ?? -10;
@@ -648,32 +620,18 @@ async function save({ silent = false } = {}) {
         protocol: form.protocol,
         temperature: Number(form.temperature),
         providers: buildLlmProviders(),
+        vision_enabled: !!form.vision_enabled,
+        vision_model: String(form.vision_model || "").trim(),
+        vision_max_tokens: Math.max(256, Number(form.vision_max_tokens) || 4096),
       },
-      fofa: {
-        max_pages: Number(form.max_pages),
-        page_size: Number(form.page_size),
-        default_intent_mode: form.default_intent_mode,
-      },
-      engines: {},
       defaults: {
         concurrency: Number(form.concurrency),
         deepen_cap: Number(form.deepen_cap),
         skip_score_threshold: Number(form.skip_score_threshold),
         worker_prompt_version: form.worker_prompt_version,
-        engine: form.default_engine || "fofa",
       },
     };
     if (secretReady(form.api_key)) body.llm.api_key = form.api_key.trim();
-    for (const [name, eng] of Object.entries(form.engines || {})) {
-      const patch = { base_url: eng.base_url || "" };
-      if (secretReady(eng.key)) patch.key = eng.key.trim();
-      body.engines[name] = patch;
-    }
-    const fofaEng = form.engines?.fofa;
-    if (fofaEng) {
-      body.fofa.base_url = fofaEng.base_url || "";
-      if (secretReady(fofaEng.key)) body.fofa.key = fofaEng.key.trim();
-    }
     // 端点池密钥：半成品不提交，靠 key_ref 让后端保留原值
     if (llmMode.value === "pool") {
       body.llm.providers = body.llm.providers.map((provider, idx) => {
@@ -689,21 +647,10 @@ async function save({ silent = false } = {}) {
     const s = await api.updateSettings(body);
     meta.value = { updated_at: s.updated_at };
     form.api_key = "";
-    form.fofa_key = "";
     form.api_key_set = s.llm?.api_key_set;
     form.key_ref = s.llm?.key_ref || "";
     llmMode.value = s.llm?.mode === "pool" ? "pool" : "single";
     form.protocol = normalizeLlmProtocol(s.llm?.protocol);
-    form.fofa_key_set = s.fofa?.key_set;
-    const engView = s.engines || {};
-    for (const name of Object.keys(form.engines || {})) {
-      const cur = engView[name] || {};
-      form.engines[name].key = "";
-      form.engines[name].key_set = !!cur.key_set || (name === "fofa" && !!s.fofa?.key_set);
-      form.engines[name].base_url = cur.base_url || (name === "fofa" ? (s.fofa?.base_url || "") : "") || form.engines[name].base_url || "";
-      if (cur.display_name) form.engines[name].display_name = cur.display_name;
-    }
-    form.default_engine = s.defaults?.engine || form.default_engine;
     // 关键：禁止 loadLlmProviders 整表替换；就地合并，不强制改写选中索引（用户飞行中换端点不被抢回）
     if (llmMode.value === "pool") {
       mergeProvidersAfterSave(s.llm?.providers || [], clearedKeyIndexes);
@@ -837,7 +784,6 @@ async function resetAppearance() {
 const SETTINGS_TABS = [
   { id: "appearance", label: "外观", hint: "颜色与背景" },
   { id: "llm", label: "模型", hint: "LLM 通道" },
-  { id: "recon", label: "测绘", hint: "引擎与 Key" },
   { id: "runtime", label: "调度", hint: "并发深挖" },
   { id: "proxy", label: "代理", hint: "WAF 封禁换 IP" },
   { id: "data", label: "数据", hint: "备份磁盘" },
@@ -950,7 +896,6 @@ async function loadWorkdirStats() {
     workdirStats.value = await api.workdirStats();
     if (workdirStats.value) {
       cleanupRetentionDays.value = workdirStats.value.retention_days || 7;
-      tmpRetentionDays.value = workdirStats.value.tmp?.retention_days ?? 2;
     }
   } catch (e) {
     toast(String(e.message || e).replace(/^\d+\s*/, ""));
@@ -977,30 +922,6 @@ async function runCleanup() {
     toast(String(e.message || e).replace(/^\d+\s*/, ""));
   } finally {
     workdirCleaning.value = false;
-  }
-}
-
-async function runTmpCleanup() {
-  const days = Number(tmpRetentionDays.value);
-  if (!Number.isFinite(days) || days < 0) {
-    toast("保留天数不能为负数");
-    return;
-  }
-  const tip = days > 0
-    ? `将删除 /tmp 下超过 ${days} 天未写入的文件，并在总量超过上限时按最旧优先继续删。最近 30 分钟动过的不动。确定清理？`
-    : "保留天数为 0：只按总量上限清理（按最旧优先），最近 30 分钟动过的文件不动。确定清理？";
-  if (!confirm(tip)) return;
-  tmpCleaning.value = true;
-  tmpResult.value = null;
-  try {
-    const res = await api.tmpCleanup(days);
-    tmpResult.value = res;
-    toast(`已清理 ${res.deleted_entries} 项，释放 ${res.freed_human}`);
-    await loadWorkdirStats();
-  } catch (e) {
-    toast(String(e.message || e).replace(/^\d+\s*/, ""));
-  } finally {
-    tmpCleaning.value = false;
   }
 }
 </script>
@@ -1064,13 +985,6 @@ async function runTmpCleanup() {
             {{ llmMode === "pool" ? "pool" : (form.api_key_set ? "key set" : "no key") }}
           </i>
         </div>
-        <div class="settings-health">
-          <div>
-            <span>测绘</span>
-            <b>{{ form.default_engine || "fofa" }} · {{ form.max_pages }} 页</b>
-          </div>
-          <i :class="{ on: engineKeysSetCount > 0 }">{{ engineKeysSetCount > 0 ? `${engineKeysSetCount} key` : "no key" }}</i>
-        </div>
         <p class="settings-note">任务创建时可覆盖模型与调度默认值。外观写入本实例数据库与数据卷。</p>
       </aside>
 
@@ -1126,6 +1040,22 @@ async function runTmpCleanup() {
             <input type="range" min="0.08" max="0.62" step="0.01" :value="uiPrefs.wallpaperDim" @input="persistUi({ wallpaperDim: Number($event.target.value) })" />
             <small class="muted">往左拖图更清楚，往右拖字更好读</small>
           </label>
+          <label class="full">卡片透明度 {{ Math.round(uiPrefs.cardAlpha * 100) }}%
+            <input type="range" min="0.3" max="1" step="0.01" :value="uiPrefs.cardAlpha" @input="persistUi({ cardAlpha: Number($event.target.value) })" />
+            <small class="muted">开启背景图后生效：卡片 / 面板 / 标签条的背景不透明度统一跟着变；建议 60%~90%，太低会影响文字可读性</small>
+          </label>
+          <div class="create-field">
+            <span>玻璃质感</span>
+            <div class="llm-mode-switch" role="radiogroup" aria-label="玻璃质感">
+              <button type="button" :class="{ active: uiPrefs.glassMode === 'liquid' }" @click="persistUi({ glassMode: 'liquid' })">液态玻璃</button>
+              <button type="button" :class="{ active: uiPrefs.glassMode === 'solid' }" @click="persistUi({ glassMode: 'solid' })">玻璃砖</button>
+              <button type="button" :class="{ active: uiPrefs.glassMode === 'off' }" @click="persistUi({ glassMode: 'off' })">关闭</button>
+            </div>
+            <small class="muted">
+              液态玻璃：乳白玻璃底 + 背景模糊 + 颗粒质感 + 高光边，悬浮会轻微上浮；
+              玻璃砖：等同「减少透明度」，实底不模糊、字最清楚
+            </small>
+          </div>
           <div class="appearance-drop">
             <label class="full">背景图链接
               <input v-model="uiPrefs.wallpaperUrl" placeholder="https://example.com/wallpaper.jpg" @keydown.enter.prevent="applyWallpaperUrl" />
@@ -1206,8 +1136,7 @@ async function runTmpCleanup() {
             </div>
           </div>
 
-          <div v-else class="llm-pool-pane">
-            <div class="llm-pool-toolbar">
+          <div v-else class="llm-pool-pane">            <div class="llm-pool-toolbar">
               <div>
                 <b>端点列表</b>
                 <span>{{ form.llm_providers.length }} 个</span>
@@ -1304,6 +1233,31 @@ async function runTmpCleanup() {
             </div>
           </div>
 
+          <div class="vision-block full">
+            <label class="vision-toggle">
+              <input v-model="form.vision_enabled" type="checkbox" @change="scheduleAutoSave" />
+              <span>
+                <b>读图能力（可选）</b>
+                <small class="muted">
+                  开启后 worker/reviewer 获得 view_image 工具，可查看自己生成的截图
+                  （核对归属图、确认回显内容）；关闭时工具不下发、零额外 token。
+                </small>
+              </span>
+            </label>
+            <div class="vision-fields" :class="{ disabled: !form.vision_enabled }">
+              <label>视觉模型（留空 = 主通道模型）
+                <input v-model="form.vision_model" type="text"
+                  placeholder="如 workbuddy/glm-5v-turbo；留空用主模型"
+                  :disabled="!form.vision_enabled" @change="scheduleAutoSave" />
+              </label>
+              <label>单次读图 max_tokens
+                <input v-model="form.vision_max_tokens" type="number" min="256" step="256"
+                  :disabled="!form.vision_enabled" @change="scheduleAutoSave" />
+                <small class="muted">思考型模型需要余量，建议 ≥4096</small>
+              </label>
+            </div>
+          </div>
+
           <div v-if="llmTest" class="settings-test-result" :class="{ ok: llmTest.ok }">
             <div class="settings-test-head">
               <b>{{ llmTest.ok ? "LLM 可用" : "LLM 不可用" }}</b>
@@ -1324,63 +1278,6 @@ async function runTmpCleanup() {
           </div>
         </fieldset>
 
-        <fieldset v-show="settingsTab === 'recon'" class="settings-block">
-          <legend>
-            <span>资产测绘</span>
-            <small>多引擎搜集默认；创建任务可选引擎，Key 在此统一配置</small>
-          </legend>
-          <div class="settings-grid">
-            <label class="full">默认搜索引擎
-              <select v-model="form.default_engine">
-                <option v-for="eng in form.available_engines" :key="eng.name" :value="eng.name">
-                  {{ eng.display_name || eng.name }}
-                </option>
-              </select>
-            </label>
-            <p class="field-hint full">新建任务「搜索引擎」留空时使用此项。任务里仍可临时换引擎。</p>
-            <label>默认最大页数 <input v-model="form.max_pages" type="number" min="1" /></label>
-            <label>每页条数 <input v-model="form.page_size" type="number" min="1" /></label>
-            <label class="full">默认搜集方式
-              <select v-model="form.default_intent_mode">
-                <option value="">自动判断</option>
-                <option value="syntax">查询语法（当前引擎官网语法）</option>
-                <option value="intent">自然语言意图</option>
-              </select>
-            </label>
-            <p class="field-hint full">分页与搜集方式对当前选用的测绘引擎生效。</p>
-          </div>
-
-          <div class="engine-keys">
-            <h4 class="engine-keys-title">各引擎 API Key</h4>
-            <p class="field-hint">按需配置；未配 Key 的引擎在任务里选中时无法搜资产。密钥留空表示不修改。</p>
-            <div v-for="eng in form.available_engines" :key="eng.name" class="engine-key-card">
-              <div class="engine-key-head">
-                <strong>{{ form.engines[eng.name]?.display_name || eng.display_name || eng.name }}</strong>
-                <i :class="{ on: form.engines[eng.name]?.key_set }">
-                  {{ form.engines[eng.name]?.key_set ? "已配置" : "未配置" }}
-                </i>
-              </div>
-              <div class="settings-grid" v-if="form.engines[eng.name]">
-                <label class="full">API Key
-                  <input v-model="form.engines[eng.name].key" type="password"
-                    :placeholder="form.engines[eng.name]?.key_set ? '已配置，留空不修改' : (
-                      eng.name === 'censys' ? 'Platform Personal Access Token，或旧版 API_ID:SECRET' :
-                      eng.name === 'quake' ? 'X-QuakeToken（个人中心 API Token）' :
-                      ((eng.display_name || eng.name) + ' API Key')
-                    )" />
-                </label>
-                <p v-if="eng.name === 'censys'" class="field-hint full">
-                  新账号用 Censys Platform 的 Personal Access Token；仅旧 Legacy Search 才填 <code>API_ID:SECRET</code>。
-                </p>
-                <label class="full">API 端点（可选）
-                  <input v-model="form.engines[eng.name].base_url"
-                    :placeholder="eng.name === 'fofa' ? 'https://fofa.info' : '留空用官方默认'" />
-                </label>
-              </div>
-            </div>
-          </div>
-        </fieldset>
-
         <fieldset v-show="settingsTab === 'runtime'" class="settings-block">
           <legend>
             <span>调度默认</span>
@@ -1388,12 +1285,12 @@ async function runTmpCleanup() {
           </legend>
           <div class="settings-grid">
             <label>新建任务默认并发 <input v-model="form.concurrency" type="number" min="1" max="32" /></label>
-            <label>新建任务默认自动深挖上限 <input v-model="form.deepen_cap" type="number" min="0" max="10" /></label>
-            <p class="field-hint full">达到上限后停止 AI 审核触发的深挖与自动回炉，人工仍可继续深挖。默认 2，范围 0–10；0 表示关闭自动回炉。</p>
+            <label>新建任务默认深挖次数 <input v-model="form.deepen_cap" type="number" min="0" max="10" /></label>
+            <p class="field-hint full">同一目标被打回深挖的最大次数（人工 + AI 审核 + 自动 deepen_lead 合计）。默认 2，范围 0–10；0 表示关闭回炉。</p>
             <label>低分跳过阈值
               <input v-model="form.skip_score_threshold" type="number" step="1" />
             </label>
-            <p class="field-hint full">Collector 评分低于此值的目标直接跳过，避免 worker 消耗在垃圾资产上。</p>
+            <p class="field-hint full">Target 优先级评分低于此值的目标会被跳过。资产测绘已独立：低分但非纯静态的资产由测绘侧进入待挖池（standard），按评分降序排队。</p>
           </div>
         </fieldset>
 
@@ -1486,7 +1383,7 @@ async function runTmpCleanup() {
 
         <fieldset v-show="settingsTab === 'data'" class="settings-block">
           <legend>
-            <span>工作目录与临时目录</span>
+            <span>工作目录管理</span>
             <small>Worker / Escalate 等 agent 产生的临时文件磁盘占用与清理</small>
           </legend>
           <div v-if="workdirLoading" class="field-hint">加载中…</div>
@@ -1557,68 +1454,6 @@ async function runTmpCleanup() {
                     <span class="workdir-item-name">{{ d.name }}</span>
                     <span class="workdir-item-age">{{ d.error }}</span>
                   </div>
-                </div>
-              </details>
-            </div>
-          </div>
-
-          <div v-if="workdirStats?.tmp" class="workdir-panel workdir-subpanel">
-            <div class="workdir-subpanel-head">
-              <span class="workdir-subpanel-title">临时目录</span>
-              <code class="workdir-subpanel-path">{{ workdirStats.tmp.tmp_root }}</code>
-            </div>
-            <div class="workdir-stats-grid">
-              <div class="workdir-stat-item">
-                <span class="workdir-stat-label">磁盘占用</span>
-                <b class="workdir-stat-value">{{ workdirStats.tmp.total_size_human }}</b>
-              </div>
-              <div class="workdir-stat-item">
-                <span class="workdir-stat-label">可清理</span>
-                <b class="workdir-stat-value small">{{ workdirStats.tmp.deletable_size_human }}</b>
-              </div>
-              <div class="workdir-stat-item">
-                <span class="workdir-stat-label">自动清理</span>
-                <b class="workdir-stat-value" :class="workdirStats.tmp.auto_cleanup_enabled ? 'on' : 'off'">
-                  {{ workdirStats.tmp.auto_cleanup_enabled ? `已开启（${workdirStats.tmp.retention_days}天）` : '已关闭' }}
-                </b>
-              </div>
-              <div class="workdir-stat-item">
-                <span class="workdir-stat-label">总量上限</span>
-                <b class="workdir-stat-value small">{{ workdirStats.tmp.max_human || '不限' }}</b>
-              </div>
-            </div>
-            <p class="field-hint">
-              worker 下载的 apk / exe / heapdump / JS 转储落在这里，不计入工作目录。
-              超过 {{ workdirStats.tmp.retention_days }} 天未写入的会被清掉，总量超过上限时按最旧优先继续删，最近 30 分钟动过的不动。
-              共 {{ workdirStats.tmp.entries }} 项，其中 {{ workdirStats.tmp.deletable_entries }} 项可清理。
-            </p>
-            <div class="workdir-cleanup-controls">
-              <label class="workdir-retention-label">
-                清理保留天数
-                <input v-model.number="tmpRetentionDays" type="number" min="0" max="365" />
-              </label>
-              <button type="button" :disabled="tmpCleaning" @click="runTmpCleanup">
-                {{ tmpCleaning ? "清理中…" : "清理临时文件" }}
-              </button>
-            </div>
-            <div v-if="tmpResult" class="workdir-result">
-              <div class="workdir-result-summary">
-                <span>清理完成</span>
-                <span>扫描 {{ tmpResult.scanned_entries }} 项</span>
-                <span>删除 {{ tmpResult.deleted_entries }} 项</span>
-                <span v-if="tmpResult.failed_entries">失败 {{ tmpResult.failed_entries }} 项</span>
-                <span>释放 {{ tmpResult.freed_human }}</span>
-              </div>
-              <details v-if="tmpResult.deleted?.length" class="workdir-result-details">
-                <summary>已清理条目（{{ tmpResult.deleted.length }}）</summary>
-                <div class="workdir-result-list">
-                  <div v-for="d in tmpResult.deleted.slice(0, 100)" :key="d.name" class="workdir-result-item">
-                    <span class="workdir-item-name">{{ d.name }}</span>
-                    <span class="workdir-item-size">{{ d.size_human }}</span>
-                  </div>
-                  <p v-if="tmpResult.deleted.length > 100" class="field-hint">
-                    仅显示前 100 条，共 {{ tmpResult.deleted.length }} 条
-                  </p>
                 </div>
               </details>
             </div>

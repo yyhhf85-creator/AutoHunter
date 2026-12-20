@@ -117,7 +117,7 @@ def download_snapshot(request: Request, name: str):
         raise HTTPException(404, str(exc)) from exc
     return FileResponse(
         path,
-        media_type="application/gzip" if path.name.endswith(".gz") else "application/x-sqlite3",
+        media_type="application/gzip" if path.name.endswith(".gz") else "application/octet-stream",
         filename=name,
     )
 
