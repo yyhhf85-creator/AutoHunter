@@ -649,33 +649,6 @@ class Worker:
                     )
                 messages.append({"role": "user", "content": nudge})
 
-            # 软阈值宽限结束仍无实锤且模型不主动收尾 → 强制收敛，避免 70~80 轮空转
-            grace = int(getattr(worker_config, "soft_grace_rounds", 8) or 0)
-            if (
-                self._finished is None
-                and not self.findings
-                and soft_rounds > 0
-                and grace > 0
-                and rounds >= soft_rounds + grace
-            ):
-                reason = (
-                    f"已 {rounds} 轮（软阈值 {soft_rounds} + 宽限 {grace} 轮）未取得可验证实锤，"
-                    f"系统强制收敛收尾（no_vuln）；剩余线索可在后续人工复核/深挖中继续验证"
-                )
-                self._finished = {
-                    "verdict": "no_vuln",
-                    "summary": reason,
-                    "failure_kind": "soft_grace_exhausted",
-                }
-                self._emit(
-                    "worker_forced_finish",
-                    round=rounds,
-                    soft_rounds=soft_rounds,
-                    grace_rounds=grace,
-                    verdict="no_vuln",
-                )
-                break
-
         verdict = Verdict(self._finished["verdict"]) if self._finished else Verdict.error
         if self.findings and verdict == Verdict.no_vuln:
             verdict = Verdict.found  # 有漏洞却说 no_vuln，以实际为准
@@ -710,9 +683,6 @@ class Worker:
             max_rounds = min(max_rounds, 30)
         elif intensity == "quick":
             soft_rounds = min(soft_rounds, 18)
-            quick_cap = int(getattr(worker_config, "quick_max_rounds", 30) or 30)
-            if quick_cap > 0:
-                max_rounds = min(max_rounds, max(soft_rounds + 2, quick_cap))
         return max(1, max_rounds), max(1, min(soft_rounds, max_rounds))
 
     def _cancelled_result(self, rounds: int) -> WorkerResult:

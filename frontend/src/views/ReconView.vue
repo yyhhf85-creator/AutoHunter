@@ -272,7 +272,6 @@ onUnmounted(() => { clearInterval(pollTimer); pollTimer = null; });
     <div v-if="health" class="recon-health" :class="{ warn: (health.llm?.quota_errors || 0) > 0 || (health.llm?.error_rate || 0) >= 0.2 }">
       <b>运行健康</b>
       <span>模型 {{ health.llm?.window_minutes || 15 }} 分钟：{{ health.llm?.rounds || 0 }} 轮 · 错误 {{ health.llm?.errors || 0 }}（{{ Math.round((health.llm?.error_rate || 0) * 100) }}%）</span>
-      <span>强制收敛 {{ health.llm?.forced_finish || 0 }}</span>
       <span>挖掘扫描 {{ health.targets?.scanning || 0 }} · 排队 {{ health.targets?.queued || 0 }}</span>
       <span v-if="(health.llm?.quota_errors || 0) > 0" class="rh-bad">额度/余额错误 {{ health.llm.quota_errors }}</span>
       <span v-for="(w, i) in (health.warnings || [])" :key="i" class="rh-bad">{{ w }}</span>

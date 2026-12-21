@@ -436,11 +436,11 @@ async def main() -> None:
 
             from app.agents.worker import Worker as _W
             from app.config import worker_config as _wc
-            assert _wc.soft_grace_rounds >= 0 and _wc.quick_max_rounds > 0
             _wk = _W.__new__(_W)
             _wk._enterprise = False
             _wk.target_meta = {"playbook_route": {"route_id": "generic_admin_api", "intensity": "quick"}}
-            assert _wk._route_rounds(45, 25) == (30, 18), _wk._route_rounds(45, 25)
+            # 与原始 zip 规则一致：quick 只压软提醒阈值到 18，不额外压低硬上限
+            assert _wk._route_rounds(45, 25) == (45, 18), _wk._route_rounds(45, 25)
             _wk.target_meta = {"playbook_route": {"route_id": "generic_admin_api", "intensity": ""}}
             assert _wk._route_rounds(45, 25) == (45, 25)
 

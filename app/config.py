@@ -52,10 +52,6 @@ class WorkerConfig(BaseModel):
     max_rounds: int = int(os.environ.get("WORKER_MAX_ROUNDS", "90"))
     # 软引导阈值：超过此轮数后每轮催 worker 收尾，减少低价值空转（不硬杀，保质量）
     soft_rounds: int = int(os.environ.get("WORKER_SOFT_ROUNDS", "45"))
-    # 软阈值后的宽限轮：软提醒无效时最多再给 N 轮，仍无实锤则强制收尾
-    soft_grace_rounds: int = int(os.environ.get("WORKER_SOFT_GRACE_ROUNDS", "8"))
-    # quick 路线的硬轮数上限（低于通用 max_rounds，快速过展示型/低价值目标）
-    quick_max_rounds: int = int(os.environ.get("WORKER_QUICK_MAX_ROUNDS", "30"))
     # 企业模式预算（深挖需要更大空间：分层递进 + 据点深挖 + 链式扩大）。
     # edu 走量沿用上面的 90/45；企业单目标挖透，给到 110/60。
     enterprise_max_rounds: int = int(os.environ.get("ENTERPRISE_WORKER_MAX_ROUNDS", "110"))

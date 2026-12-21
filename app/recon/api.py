@@ -343,7 +343,6 @@ async def recon_health(session: AsyncSession = Depends(get_session)):
             "quota_errors": quota_errors,
             "error_rate": error_rate,
             "provider_failed": int(kind_counts.get("llm_provider_failed", 0)),
-            "forced_finish": int(kind_counts.get("worker_forced_finish", 0)),
         },
         "warnings": warnings,
     }
